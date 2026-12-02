@@ -33,6 +33,7 @@ from src.jobs.sources.base import (
     SourceError,
     extract_jsonld_jobs,
     html_to_text,
+    plain_reason,
     posting_from_jsonld,
     stable_id,
 )
@@ -540,9 +541,9 @@ def find(ws: Workspace, query: OneJobQuery) -> OneJobResults:
         progress.step("Reading the posting link")
         linked = _from_link(ws, query, errors)
         if any(len(j.description) > search_service.ENRICH_BELOW for j in linked):
-            return OneJobResults(jobs=linked[:15], errors=errors)
+            return OneJobResults(jobs=linked[:15], errors=_plain(errors))
         found = _blocked_link(ws, query, errors)
-        return OneJobResults(jobs=(found or linked)[:15], errors=errors)
+        return OneJobResults(jobs=(found or linked)[:15], errors=_plain(errors))
     job_id = query.job_id.strip()
     candidates: list[JobPosting] = []
     if re.fullmatch(r"reed:\d+", job_id, re.I):
@@ -572,7 +573,12 @@ def find(ws: Workspace, query: OneJobQuery) -> OneJobResults:
     )
     # A posting that could not be opened is not an unavailable source.
     errors = {k: v for k, v in errors.items() if not k.startswith("enrich ")}
-    return OneJobResults(jobs=hits[:15], errors=errors)
+    return OneJobResults(jobs=hits[:15], errors=_plain(errors))
+
+
+def _plain(errors: dict[str, str]) -> dict[str, str]:
+    """Source errors in words the user can act on ("blocked: ... wait before retrying")."""
+    return {key: plain_reason(why) for key, why in errors.items()}
 
 
 def refresh_saved(ws: Workspace, job_id: str, description: str | None = None) -> SavedJob:

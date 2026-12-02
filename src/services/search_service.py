@@ -63,7 +63,14 @@ from src.jobs.profile_memory import (
     summarize_profile,
 )
 from src.jobs.screener import VerdictCache, apply_verdicts, screen_jobs
-from src.jobs.sources.base import HttpFetcher, SourceError, site_unavailable
+from src.jobs.sources.base import (
+    BLOCKED_PREFIX,
+    HttpFetcher,
+    SourceError,
+    is_blocked,
+    plain_reason,
+    site_unavailable,
+)
 from src.jobs.sources.browser import BrowserFetcher
 from src.jobs.sources.companies import EmployerFeedReader
 from src.jobs.sources.gmail_alerts import GmailAlertSource, GmailAuth
@@ -329,6 +336,10 @@ async def _collect(
         new_alerts_only=names == ["gmail_alerts"] if new_alerts_only is None else new_alerts_only,
     )
     skipped |= gmail_skipped
+    relocate = bool(cv is not None and cv.preferences.willing_to_relocate)
+    for src in sources:
+        if hasattr(src, "open_abroad"):  # company feeds open postings abroad only then
+            src.open_abroad = relocate
     counts: dict[str, int] = {}
     jobs, errors = await _capture(
         sources, req.query, query, counts, emit, ws.settings.source_workers
@@ -1536,28 +1547,68 @@ def _source_report(
 ) -> list[SourceReport]:
     """Which sources ran, how many postings each returned, and which failed or were skipped.
 
-    A host that served its own maintenance page is reported skipped, not failed: nothing is
-    broken here and the detail says so plainly instead of quoting a 500 (user's decision
-    2026-11-23). It stays retryable, since the site comes back.
+    A host that served its own maintenance page, or that refuses automated visits for now, is
+    reported skipped, not failed: nothing is broken here and the detail says so in plain words
+    instead of quoting an HTTP error (user's decisions 2026-11-23, 2026-12-02,
+    `base.plain_reason`). It stays retryable, since the site comes back.
     """
     report: list[SourceReport] = []
     for src in sources:
         if src.name in errors:
-            why = errors[src.name]
+            why = plain_reason(errors[src.name])
             status = "skipped" if site_unavailable(why) else "failed"
             report.append(SourceReport(name=src.name, status=status, detail=why))
             continue
-        partial = sum(1 for key in errors if key.startswith(f"{src.name}:"))
         report.append(
             SourceReport(
                 name=src.name,
                 status="used",
                 fetched=counts.get(src.name, 0),
-                detail=f"{partial} partial error(s)" if partial else None,
+                detail=_partial_detail(src.name, errors),
             )
         )
-    report += [SourceReport(name=n, status="skipped", detail=why) for n, why in skipped.items()]
+    report += [
+        SourceReport(name=n, status="skipped", detail=plain_reason(why))
+        for n, why in skipped.items()
+    ]
     return report
+
+
+def _unprefixed(why: str) -> str:
+    return why[len(BLOCKED_PREFIX) :].lstrip(": ") if is_blocked(why) else why
+
+
+# A source's postings carry its name, or LinkedIn's, before the colon of their id.
+_ID_PREFIX = {"linkedin_search": "linkedin"}
+
+
+def _partial_detail(name: str, errors: dict[str, str]) -> str | None:
+    """What went wrong part-way for a source that still returned postings, in plain words:
+    a site that began refusing automated visits first (and, for company feeds, which
+    employers' sites did), then postings it would not open, then other errors as a count."""
+    parts = [(key[len(name) + 1 :], plain_reason(v)) for key, v in errors.items()
+             if key.startswith(f"{name}:")]  # fmt: skip
+    prefix = f"enrich {_ID_PREFIX.get(name, name)}:"
+    unread = [plain_reason(v) for key, v in errors.items() if key.startswith(prefix)]
+    blocked = [(where, why) for where, why in parts if is_blocked(why)]
+    notes: list[str] = []
+    if blocked and name == "company":
+        sites = ", ".join(sorted({where for where, _ in blocked}))
+        notes.append(
+            f"{BLOCKED_PREFIX} by {sites}: their careers sites limit automated visits (too many "
+            "requests), so their postings were skipped this time; try again in a few hours"
+        )
+    elif blocked:
+        notes.append(f"{BLOCKED_PREFIX} part-way: {_unprefixed(blocked[0][1])}")
+    if any(is_blocked(why) for why in unread):
+        notes.append(
+            f"{sum(is_blocked(why) for why in unread)} posting(s) not opened: the site is "
+            "blocking automated visits for now (bot protection); paste their text to judge them"
+        )
+    others = len(parts) - len(blocked)
+    if others:
+        notes.append(f"{others} other error(s)")
+    return "; ".join(notes) or None
 
 
 def _shortlist(report: MatchReport, settings: Settings) -> list[JobPosting]:

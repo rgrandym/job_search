@@ -1060,3 +1060,9 @@ def test_remote_countries_never_touch_an_onsite_posting() -> None:
     query = SearchQuery(titles=["Scientist"], remote_countries=["United Kingdom"])
     reasons = scorer.hard_exclusions(profile_from_query(query), job)
     assert not any("remote countries" in r for r in reasons)
+
+
+def test_a_uk_town_named_like_a_us_state_is_not_read_as_the_us() -> None:
+    from src.jobs.countries import countries_named
+
+    assert countries_named("Remote / Washington, Tyne and Wear") is None

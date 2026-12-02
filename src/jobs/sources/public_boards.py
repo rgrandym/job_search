@@ -16,7 +16,8 @@ LinkedIn is read without robots.txt (it disallows every crawler) but slowly: one
 postings opened per search, and at most `linkedin_max_search_requests` search pages in all
 (plus `linkedin_remote_search_requests` for the one remote search, `fetch_remote`).
 When LinkedIn asks to slow down (HTTP 429/999) it waits (Retry-After, else
-`linkedin_cooldown_s`) and resumes, at most `linkedin_max_cooldowns` times. The others are read
+`linkedin_cooldown_s`) and resumes, at most `linkedin_max_cooldowns` times; a refusal that
+stands rests LinkedIn between searches (`sources.rest`). The others are read
 within their robots.txt; Totaljobs disallows paging a radius search, so only page 1 is read.
 
 UNVERIFIED: LinkedIn's markup and its `f_WT` / `f_TPR` filters are mapped from its public pages
@@ -40,7 +41,9 @@ from src.cv.models import WorkArrangement
 from src.jobs.countries import EUROPE
 from src.jobs.models import JobPosting, SearchQuery
 from src.jobs.sources.base import (
+    BLOCKED_PREFIX,
     HttpFetcher,
+    SiteUnavailable,
     SourceError,
     country_code,
     extract_jsonld_jobs,
@@ -53,6 +56,7 @@ from src.jobs.sources.base import (
     transient,
 )
 from src.jobs.sources.job_boards import uk_only
+from src.jobs.sources.rest import answered, clock, rest, resting
 
 LINKEDIN_SEARCH = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
 LINKEDIN_POSTING = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{id}"
@@ -70,6 +74,7 @@ TOTALJOBS_DEFAULT_RADIUS = 10
 JOBS_AC_UK = "https://www.jobs.ac.uk"
 NHS_SEARCH = "https://www.jobs.nhs.uk/api/v1/search_xml"
 LINKEDIN_PAGE = 10  # cards per LinkedIn page
+LINKEDIN = "linkedin"  # its key in `sources.rest`
 LINKEDIN_WORKPLACE: dict[WorkArrangement, str] = {"onsite": "1", "remote": "2", "hybrid": "3"}
 _NOT_A_SALARY = {"", "competitive", "unspecified", "negotiable", "not specified"}
 
@@ -129,10 +134,19 @@ class LinkedInSource:
         self._search_cap = self.settings.linkedin_max_search_requests
         self._cooldowns = 0
         self._refused = False
+        self._throttled = False  # refused for too many requests (not stopped by the user)
 
     def fetch(self, query: SearchQuery) -> list[JobPosting]:
         self.errors, self._details, self._searches, self._refused = {}, 0, 0, False
-        self._cooldowns = 0
+        self._cooldowns, self._throttled = 0, False
+        why = resting(self.settings, LINKEDIN)
+        if why:  # asking again while refused only prolongs it (`sources.rest`)
+            self._refused = True
+            raise SiteUnavailable(
+                f"{BLOCKED_PREFIX}: LinkedIn limits automated visits and refused this computer, "
+                f"so it is {why}. It rejoins by itself; retry after that. LinkedIn alert emails "
+                "still come through Gmail"
+            )
         self._search_cap = self.settings.linkedin_max_search_requests
         jobs: dict[str, JobPosting] = {}
         per_search, cap = query.search_budget()
@@ -149,9 +163,23 @@ class LinkedInSource:
                         break
                     for job in self._search(term, place, mode, query, pages):
                         jobs.setdefault(job.id, job)
+        self._note_answer()
         if self._refused and not jobs:
             raise SourceError(self.errors.get("search", "LinkedIn refused the search"))
         return list(jobs.values())[:cap]
+
+    def _note_answer(self) -> None:
+        """Rest LinkedIn after a refusal that stood, saying so plainly; a search it answered
+        clears the record. A search the user stopped is neither."""
+        if self._throttled:
+            until = rest(self.settings, LINKEDIN, "too many requests")
+            self.errors["search"] = (
+                f"{BLOCKED_PREFIX}: LinkedIn began refusing this computer's searches (too many "
+                f"requests: it limits automated visits as bot protection). The app leaves it "
+                f"alone until {clock(until)}, then it rejoins by itself; retry after that"
+            )
+        elif not self._refused:
+            answered(self.settings, LINKEDIN)
 
     def fetch_remote(self, query: SearchQuery) -> list[JobPosting]:
         """Remote postings for every remote country in one search per term, through LinkedIn's
@@ -167,6 +195,7 @@ class LinkedInSource:
                 break
             for job in self._search(term, place, "remote", query, 1):
                 jobs.setdefault(job.id, job)
+        self._note_answer()
         return list(jobs.values())
 
     def _search(
@@ -194,6 +223,7 @@ class LinkedInSource:
             except SourceError as exc:  # still refused after the waits: stop here
                 self.errors["search"] = f"LinkedIn stopped answering: {exc}"
                 self._refused = True
+                self._throttled = self._throttled or slow_down_status(exc) is not None
                 break
             cards = parse_linkedin_cards(body)
             for job in cards:
@@ -209,12 +239,18 @@ class LinkedInSource:
         """The full posting, for at most `linkedin_max_details` shortlisted jobs per search."""
         if self._refused or self._details >= self.settings.linkedin_max_details:
             return job
+        if resting(self.settings, LINKEDIN):
+            self._refused = True
+            return job
         self._details += 1
         try:
             body = self._get(LINKEDIN_POSTING.format(id=job.id.split(":")[-1]))
         except SourceError as exc:
-            if slow_down_status(exc) is not None or str(exc) == "stopped":
+            if slow_down_status(exc) is not None:
                 self._refused = True  # still refused after the waits
+                rest(self.settings, LINKEDIN, "too many requests")
+            elif str(exc) == "stopped":
+                self._refused = True
             raise
         return job.model_copy(update=linkedin_details(body, job))
 

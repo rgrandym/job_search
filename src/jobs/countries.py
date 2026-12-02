@@ -31,6 +31,8 @@ _MORE_COUNTRIES: dict[str, str] = {
 }  # fmt: skip
 # Parts of a country that ATS location lists name without the country ("Remote - Texas").
 # Longer names win, so "New Mexico", "New England" and "New South Wales" are not misread.
+# Names shared with UK places (Washington, Tyne and Wear; Georgia is also a country) are left
+# out: such a posting counts as naming no country and is kept.
 _SUBDIVISIONS: dict[str, str] = {
     **{s: "us" for s in (
         "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut",
@@ -39,7 +41,7 @@ _SUBDIVISIONS: dict[str, str] = {
         "mississippi", "missouri", "montana", "nebraska", "nevada", "new hampshire",
         "new jersey", "new mexico", "new york", "north carolina", "north dakota", "ohio",
         "oklahoma", "oregon", "pennsylvania", "rhode island", "south carolina", "south dakota",
-        "tennessee", "texas", "utah", "vermont", "virginia", "washington", "west virginia",
+        "tennessee", "texas", "utah", "vermont", "virginia", "west virginia",
         "wisconsin", "wyoming", "new england",
     )},
     **{s: "ca" for s in (

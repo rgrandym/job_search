@@ -39,6 +39,7 @@ from __future__ import annotations
 import contextvars
 import html
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from difflib import SequenceMatcher
@@ -52,6 +53,7 @@ from pydantic import BaseModel, TypeAdapter, model_validator
 
 from src.core.config import Settings, get_settings
 from src.cv.models import WorkArrangement
+from src.jobs.countries import ANYWHERE, countries_named, remote_country_ok
 from src.jobs.models import JobPosting, SearchQuery
 from src.jobs.sources.base import (
     HttpFetcher,
@@ -313,6 +315,8 @@ class CompanyCareersSource(CareerSiteFeeds):
             companies = load_companies(path) if path.exists() else []
         self.companies = companies
         self.errors: dict[str, str] = {}
+        # Open postings based abroad too (the candidate would relocate): set by the search.
+        self.open_abroad = False
 
     def fetch(self, query: SearchQuery) -> list[JobPosting]:
         if not self.companies:
@@ -693,8 +697,10 @@ class CompanyCareersSource(CareerSiteFeeds):
         listed: dict[str, str] = {}
         terms = query.search_terms()
         per_term = max(WORKDAY_PAGE, WORKDAY_MAX_LISTED // len(terms))  # 16 CV terms: 1 page each
+        away = None if facets or self.open_abroad else elsewhere(query)
         for term in terms:
-            listed.update(self._workday_list(api, facets, term, query.posted_within_days, per_term))
+            found = self._workday_list(api, facets, term, query.posted_within_days, per_term, away)
+            listed.update(found)
         return [
             self._workday_job(c, api, m["tenant"], path, places)
             for path in self._shortlist(query, listed)
@@ -707,9 +713,11 @@ class CompanyCareersSource(CareerSiteFeeds):
         term: str,
         max_days: int | None = None,
         max_listed: int = WORKDAY_MAX_LISTED,
+        away: Callable[[str], bool] | None = None,
     ) -> dict[str, str]:
         """externalPath -> title for one search term, paging up to WORKDAY_MAX_LISTED and
-        skipping postings older than `max_days` (their "Posted 3 Days Ago" label)."""
+        skipping postings older than `max_days` (their "Posted 3 Days Ago" label) and, when
+        given, those whose listed `locationsText` is `away` (based elsewhere)."""
         listed: dict[str, str] = {}
         total = max_listed
         for offset in range(0, max_listed, WORKDAY_PAGE):
@@ -722,7 +730,8 @@ class CompanyCareersSource(CareerSiteFeeds):
                 {
                     p["externalPath"]: p.get("title", "")
                     for p in page
-                    if max_days is None or workday_age_days(p.get("postedOn")) <= max_days
+                    if (max_days is None or workday_age_days(p.get("postedOn")) <= max_days)
+                    and not (away and away(str(p.get("locationsText") or "")))
                 }
             )
             if len(page) < WORKDAY_PAGE or offset + WORKDAY_PAGE >= total:
@@ -823,6 +832,29 @@ def workday_location_facets(
     if best:
         return {best[0]: best[1]}
     return None if country_facet else {}
+
+
+def elsewhere(query: SearchQuery) -> Callable[[str], bool] | None:
+    """Whether a listed location is based where the search would set the posting aside, so
+    it is never opened (user's report 2026-12-02: a board without a country filter opened
+    postings worldwide, each one more slow request, only for the location rule to drop them).
+    It names only other countries, or is remote from none of the remote countries chosen.
+    "2 Locations", or a label naming no country, is opened. None without a search country.
+    UNVERIFIED: Workday's `locationsText` listing field is mapped from its public responses
+    as commonly seen; a board without it is unaffected."""
+    code = country_code(query.country)
+    if code is None:
+        return None
+
+    def away(label: str) -> bool:
+        named = countries_named(label)
+        if named is None or ANYWHERE in named:
+            return False
+        if re.search(r"\bremote\b", label, re.IGNORECASE):
+            return not remote_country_ok(label, query.remote_countries)
+        return code not in named
+
+    return away
 
 
 def workday_brand(info: dict[str, Any], company: str) -> str:

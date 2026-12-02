@@ -92,8 +92,46 @@ def maintenance_notice(resp: httpx.Response) -> bool:
 
 
 def site_unavailable(detail: str | None) -> bool:
-    """Whether a source's recorded error says the host itself was down for maintenance."""
-    return detail is not None and detail.lstrip().lower().startswith(UNAVAILABLE_PREFIX)
+    """Whether a source's recorded error says the host itself was down for maintenance, or is
+    refusing automated visits for now (`BLOCKED_PREFIX`): nothing is broken, try again later."""
+    low = (detail or "").lstrip().lower()
+    return low.startswith(UNAVAILABLE_PREFIX) or low.startswith(BLOCKED_PREFIX)
+
+
+BLOCKED_PREFIX = "blocked"
+RATE_LIMITED = (
+    f"{BLOCKED_PREFIX}: too many requests from this computer; the site is limiting automated "
+    "visits (bot protection). Wait a few hours before retrying"
+)
+BOT_CHECK = (
+    f"{BLOCKED_PREFIX}: the site asked to verify a human (a bot check), so the posting was not "
+    "read; paste its text, or try again in a few hours"
+)
+_PLAIN: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(?:site unavailable|blocked)\b", re.I), ""),  # already plain
+    (re.compile(r"\b(?:429|999)\b|too many requests", re.I), RATE_LIMITED),
+    (re.compile(r"verify a human|captcha|sign in to view", re.I), BOT_CHECK),
+    (re.compile(r"\b403\b|forbidden", re.I), "refused access (HTTP 403): the site turns "
+     "automated visits away"),
+    (re.compile(r"timed? ?out", re.I), "the site did not answer in time; try again later"),
+    (re.compile(r"\b404\b|not found", re.I), "page not found (HTTP 404): the site may have "
+     "moved its jobs"),
+)  # fmt: skip
+
+
+def plain_reason(detail: str) -> str:
+    """What a raw source error means, in words the user can act on (user's request
+    2026-12-02: "blocked due to bot behaviour, wait before retrying", not an HTTP dump).
+    Unknown errors are returned as they are."""
+    for pattern, words in _PLAIN:
+        if pattern.search(detail):
+            return words or detail
+    return detail
+
+
+def is_blocked(detail: str) -> bool:
+    """Whether a plain reason says the site is refusing automated visits for now."""
+    return detail.lstrip().lower().startswith(BLOCKED_PREFIX)
 
 
 def _check_stopped() -> None:

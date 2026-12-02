@@ -897,3 +897,38 @@ def test_a_thin_board_posting_is_read_from_the_employers_feed(settings: Settings
     assert read.apply_url == "https://boards.greenhouse.io/altoslabs/jobs/9"
     other = job.model_copy(update={"title": "Head of Finance"})
     assert reader.enrich(other) is other  # not the same job
+
+
+def test_workday_without_a_country_filter_never_opens_postings_based_elsewhere(
+    settings: Settings,
+) -> None:
+    """User's report 2026-12-02: a board without a country filter opened postings worldwide
+    only for the location rule to drop them. Its own listing says where each one is."""
+    listing = {
+        "total": 5,
+        "jobPostings": [
+            {"title": "Scientist", "externalPath": "/job/uk_R1", "locationsText": "UK - Oxford"},
+            {"title": "Scientist", "externalPath": "/job/us_R2", "locationsText": "USA - Boston"},
+            {"title": "Scientist", "externalPath": "/job/many_R3", "locationsText": "3 Locations"},
+            {"title": "Scientist", "externalPath": "/job/es_R4", "locationsText": "Remote - Spain"},
+            {"title": "Scientist", "externalPath": "/job/us_R5", "locationsText": "Remote - USA"},
+        ],
+    }
+
+    def opened(relocate: bool) -> set[str]:
+        detail = {"jobPostingInfo": {"id": "1", "title": "Scientist", "startDate": "2026-09-29"}}
+        routes: dict[str, Any] = {"/robots.txt": "", f"{WD_API}/jobs": lambda _: {**listing}}
+        routes.update({f"{WD_API}/job/{k}": detail for k in ("uk_R1", "us_R2", "many_R3")})
+        routes.update({f"{WD_API}/job/{k}": detail for k in ("es_R4", "us_R5")})
+        http, seen = _http(settings, routes)
+        source = CompanyCareersSource([], http, settings)
+        source.open_abroad = relocate
+        board = CompanyBoard(name="Acme", ats="workday", url=f"https://{WD}/Careers")
+        query = SearchQuery(
+            titles=["Scientist"], country="United Kingdom", remote_countries=["Spain"]
+        )
+        source.fetch_board(board, query)
+        return {str(r.url).rsplit("/", 1)[-1] for r in seen if "/job/" in str(r.url)}
+
+    assert opened(False) == {"uk_R1", "many_R3", "es_R4"}
+    assert opened(True) == {"uk_R1", "us_R2", "many_R3", "es_R4", "us_R5"}

@@ -593,6 +593,12 @@ def test_chrome_stops_at_a_challenge_and_keeps_robots_txt(settings: Settings) ->
     with pytest.raises(SourceError, match="earlier"):  # then it is left for this search
         fetcher.enrich(job)
     assert len(opened) == 2
+    # and the next search's Chrome rests on that site too, without loading the page again
+    later, again = _chrome(settings.model_copy(update={"browser_host_strikes": 2}),
+                           {indeed: challenge})  # fmt: skip
+    with pytest.raises(SourceError, match="resting until"):
+        later.enrich(job)
+    assert again == []
 
     private = JobPosting(id="c:1", title="Scientist", company="Acme",
                          url="https://careers.example/private/1")  # fmt: skip
@@ -864,3 +870,82 @@ def test_a_posting_that_mentions_downtime_is_still_read(settings: Settings) -> N
 
     fetcher = HttpFetcher(settings, _client(handler))
     assert "Research Technician" in fetcher.get("https://example.com/job/1").text
+
+
+def test_a_refused_linkedin_rests_between_searches_and_rests_longer_in_a_row(
+    settings: Settings,
+) -> None:
+    """User's report 2026-12-02: back-to-back searches met a refusal at the first request and
+    waited out every cooldown. A refusal that stands rests LinkedIn; the next search skips it
+    without a request, as a site that is down (not a broken source)."""
+    from src.jobs.sources import rest
+    from src.jobs.sources.base import SiteUnavailable, site_unavailable
+
+    asked: list[str] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return httpx.Response(429)
+
+    source = LinkedInSource(HttpFetcher(settings, _client(refuse)), settings)
+    with pytest.raises(SourceError):
+        source.fetch(SearchQuery(titles=["Chemist"]))
+    first = len(asked)
+    assert first and rest.resting(settings, "linkedin")
+
+    with pytest.raises(SiteUnavailable) as skipped:
+        source.fetch(SearchQuery(titles=["Chemist"]))
+    assert len(asked) == first  # not asked again while resting
+    assert site_unavailable(str(skipped.value)) and "rejoins by itself" in str(skipped.value)
+    job = JobPosting(id="linkedin:1", title="Chemist", company="Acme")
+    assert source.enrich(job) is job  # its postings wait too
+
+    now = 1_000_000.0
+    steps = [rest.rest(settings, "x", "429", now + i * 30 * 3600) for i in range(4)]
+    gaps = [until - (now + i * 30 * 3600) for i, until in enumerate(steps)]
+    assert gaps == [2 * 3600, 6 * 3600, 24 * 3600, 24 * 3600]  # longer each refusal in a row
+    rest.answered(settings, "x")
+    assert rest.rest(settings, "x", "429", now) - now == 2 * 3600  # an answer resets it
+
+
+def test_a_linkedin_search_it_answers_clears_the_rest_record(settings: Settings) -> None:
+    import time
+
+    from src.jobs.sources import rest
+
+    rest.rest(settings, "linkedin", "429", now=0.0)  # long over
+    source = LinkedInSource(
+        HttpFetcher(settings, _client(lambda _: httpx.Response(200, text=_card(1, "Chemist")))),
+        settings,
+    )
+    assert source.fetch(SearchQuery(titles=["Chemist"]))
+    assert rest.rest(settings, "linkedin", "429") - time.time() <= 2 * 3600 + 5
+
+
+def test_source_problems_are_reported_in_plain_words() -> None:
+    """User's request 2026-12-02: say "blocked, wait before retrying", not an HTTP error."""
+    from src.jobs.sources.base import is_blocked, plain_reason, site_unavailable
+    from src.services.search_service import _source_report
+
+    raw_429 = "GET https://x.example/jobs failed: Client error '429 Too Many Requests'"
+    assert is_blocked(plain_reason(raw_429)) and "Wait a few hours" in plain_reason(raw_429)
+    assert "verify a human" in plain_reason("www.linkedin.com asked to verify a human: paste")
+    assert plain_reason("read operation timed out").startswith("the site did not answer")
+    assert plain_reason("something odd") == "something odd"
+
+    class _Src:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    errors = {
+        "reed": raw_429,
+        "company:GSK": raw_429,
+        "company:Bayer": "GET https://jobs.bayer.com failed: '404 Not Found'",
+        "enrich linkedin:1": "www.linkedin.com asked to verify a human or sign in",
+    }
+    names = ["reed", "company", "linkedin_search"]
+    report = {r.name: r for r in _source_report([_Src(n) for n in names], {}, errors, {})}  # type: ignore[misc]
+    assert report["reed"].status == "skipped" and site_unavailable(report["reed"].detail)
+    company = report["company"].detail or ""
+    assert company.startswith("blocked by GSK") and "1 other error(s)" in company
+    assert "1 posting(s) not opened" in (report["linkedin_search"].detail or "")

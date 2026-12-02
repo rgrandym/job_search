@@ -46,6 +46,7 @@ from src.jobs.sources.base import (
     posting_from_jsonld,
 )
 from src.jobs.sources.public_boards import linkedin_details
+from src.jobs.sources.rest import rest, resting, site_of
 
 # Elsewhere a headless Chrome has no Dock to show in; on macOS only a headless shell is used.
 CHROME_PATHS = ("/usr/bin/google-chrome", "/usr/bin/chromium")
@@ -164,6 +165,9 @@ class BrowserFetcher:
             raise SourceError("Chrome is not available")
         if self._strikes.get(host, 0) >= self.settings.browser_host_strikes:
             raise SourceError(f"{host} asked to verify a human earlier: paste the description")
+        why = resting(self.settings, _browser_key(host))
+        if why:  # its challenge last time stands for a while (`sources.rest`)
+            raise SourceError(f"Chrome on {host} is {why}: paste the description")
         if not any(h in host for h in NO_ROBOTS_HOSTS) and not self.http.allowed(url):
             raise SourceError(f"robots.txt disallows {url}")
         with self._count:
@@ -185,6 +189,8 @@ class BrowserFetcher:
             dom = self.run(cmd, self.settings.browser_timeout_s)
         if _CHALLENGE.search(dom[:200_000]) and not _has_posting(dom):
             self._strikes[host] = self._strikes.get(host, 0) + 1
+            if self._strikes[host] >= self.settings.browser_host_strikes:
+                rest(self.settings, _browser_key(host), "asked to verify a human")
             raise SourceError(f"{host} asked to verify a human or sign in: paste the description")
         return dom
 
@@ -218,3 +224,9 @@ def posting_text(dom: str, job: JobPosting) -> str:
         return html_to_text(m.group(1))
     body = _MAIN.search(dom)
     return html_to_text(_NOISE.sub("", body.group(1) if body else dom))[:12_000]
+
+
+def _browser_key(host: str) -> str:
+    """Chrome's own rest per site (`sources.rest`): a sign-in wall in Chrome says nothing about
+    the site's search, which keeps its own record."""
+    return f"{site_of(host)}:chrome"

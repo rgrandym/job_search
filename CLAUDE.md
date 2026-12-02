@@ -394,7 +394,8 @@ Personal job-search tool: public job pages may be read, within reason.
   `sources.base.HttpFetcher` (User-Agent, per-host delay, robots checks); careers-site endpoints
   always pass `check_robots=True`. Sources run `source_workers` (3) at a time and shortlisted
   postings open in one lane per site (`enrich_workers`, 4): parallel across sites only, each
-  host keeps its delay. Open postings one by one only for titles that fit the search,
+  host keeps its delay. Open postings one by one only for titles that fit the search (and, on a Workday board
+  without a country filter, listed in the searched country: `companies.elsewhere`),
   capped by `company_max_details`.
 - A shortlisted posting still too thin to check its requirements may have its own page read
   once (`sources/pages.PostingPages`: JSON-LD only, `check_robots=True`, capped by
@@ -419,7 +420,9 @@ Personal job-search tool: public job pages may be read, within reason.
   jobs.ac.uk, NHS Jobs. List result cards per search; open full postings only in `enrich` (the
   shortlist). LinkedIn ignores robots.txt but is slow (`linkedin_delay_s`), capped
   (`linkedin_max_pages`, `linkedin_max_details`, `linkedin_max_search_requests`,
-  `linkedin_remote_search_requests` for the remote-country searches) and waits when asked to slow down (429/999, honouring Retry-After; `linkedin_cooldown_s`, at most `linkedin_max_cooldowns` per search) and only then gives up; the
+  `linkedin_remote_search_requests` for the remote-country searches) and waits when asked to slow down (429/999, honouring Retry-After; `linkedin_cooldown_s`, at most `linkedin_max_cooldowns` per search) and only then gives up, then rests between
+  searches (`sources/rest.py`, `data/site_rest.json`: 2 h, 6 h, 24 h for refusals in a row; a
+  search it answers resets it; user's report 2026-12-02); the
   others stay within their robots.txt.
 - **Headless Chrome (user's decision, 2026-10-07; silent, 2026-10-12):** a shortlisted posting
   still too thin to check its requirements may be opened in headless Chrome. On macOS that is
@@ -430,7 +433,8 @@ Personal job-search tool: public job pages may be read, within reason.
   `sources/browser.BrowserFetcher` only: a fresh empty profile per page (signed out, never the
   user's profile or cookies), robots.txt kept except for LinkedIn and Indeed postings (opened
   slowly, `browser_delay_s`), at most `browser_max_pages` per search, Stop kills it. A
-  challenge or sign-in wall ends that host for the search (the user can paste the text).
+  challenge or sign-in wall ends that host for the search (the user can paste the text) and
+  rests Chrome on that site between searches (`sources/rest.py`).
   Chrome CLI only: no Playwright or other new dependency without asking.
 - **Never:** logins or session cookies, CAPTCHA solving, proxy rotation, disguising the
   browser's identity, or other anti-bot circumvention. Indeed search is still reached through

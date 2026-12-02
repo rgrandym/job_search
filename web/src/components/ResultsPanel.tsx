@@ -62,9 +62,12 @@ const SOURCE_NAMES: Record<string, string> = {
 /** A failure the user fixes by signing in again, not by retrying. */
 const needsSignIn = (src: SourceReport) => src.status === "failed" && /reconnect|sign-in|authori[sz]/i.test(src.detail ?? "");
 
-/** Skipped because the site itself was down (its maintenance page): nothing is broken, but it
- *  is worth searching again once the site is back, so it keeps the retry button. */
-const siteUnavailable = (src: SourceReport) => src.status === "skipped" && /^site unavailable/i.test(src.detail ?? "");
+/** Skipped because the site itself was down (its maintenance page) or is refusing automated
+ *  visits for now ("blocked: ..."): nothing is broken, but it is worth searching again once the
+ *  site is back, so it keeps the retry button. */
+const siteUnavailable = (src: SourceReport) => src.status === "skipped" && /^(site unavailable|blocked)/i.test(src.detail ?? "");
+/** The site is refusing automated visits for now: retrying at once will not help. */
+const isBlocked = (src: SourceReport) => /^blocked/i.test(src.detail ?? "");
 
 /** What to do about failed sources: reconnect Gmail when its sign-in lapsed, then search only
  *  the failed sources again (their new jobs join these results), or the whole search. */
@@ -80,6 +83,7 @@ function FailedSourceActions({
   const gmail = useGmail();
   const gmailLapsed = failed.some((src) => src.name === "gmail_alerts" && needsSignIn(src));
   const blocked = gmailLapsed && !gmail.healthy && failed.length === 1; // retrying cannot help yet
+  const refusing = failed.some(isBlocked);
   const what = failed.length === 1 ? (SOURCE_NAMES[failed[0].name] ?? failed[0].name) : `the ${failed.length} sources`;
   return (
     <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -100,7 +104,13 @@ function FailedSourceActions({
           className="btn-primary py-0.5 text-[11px]"
           disabled={blocked}
           onClick={onRetryFailed}
-          title={blocked ? "Reconnect Gmail first" : "Search only these sources again; their new jobs are added to these results"}
+          title={
+            blocked
+              ? "Reconnect Gmail first"
+              : refusing
+                ? "A site here is limiting automated visits; until the time it gives, a retry skips it. Their new jobs are added to these results."
+                : "Search only these sources again; their new jobs are added to these results"
+          }
         >
           <RotateCw size={11} /> Retry {what}
         </button>
@@ -151,7 +161,7 @@ function SourcesUsed({
             <span key={src.name}>
               {i > 0 && " · "}
               <span className={src.status === "failed" ? "text-bad" : siteUnavailable(src) ? "text-warn" : undefined}>{label(src.name)}</span>{" "}
-              ({src.status === "failed" ? "failed" : "skipped"}{src.detail ? `: ${src.detail}` : ""})
+              ({siteUnavailable(src) ? src.detail : `${src.status === "failed" ? "failed" : "skipped"}${src.detail ? `: ${src.detail}` : ""}`})
             </span>
           ))}
         </p>
