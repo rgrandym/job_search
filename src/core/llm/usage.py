@@ -210,8 +210,9 @@ def record_claude_limit(info: dict[str, Any], account: str = DEFAULT_ACCOUNT) ->
         if info.get("utilization") is not None:
             win["utilization"] = info["utilization"]
         win["overage"] = bool(info.get("isUsingOverage"))
+        win["observedAt"] = time.time()
         mine[str(kind)] = win
-        mine["observed_at"] = time.time()
+        mine["observed_at"] = win["observedAt"]
         _write("usage_claude.json", _claude)
 
 
@@ -235,8 +236,9 @@ def record_claude_reading(
             win.pop("resetsAt", None)  # this is a new reading; the old reset no longer applies
             win["status"] = "allowed"
         win.setdefault("status", "allowed")
+        win["observedAt"] = time.time()
         mine[kind] = win
-        mine["observed_at"] = time.time()
+        mine["observed_at"] = win["observedAt"]
         _write("usage_claude.json", _claude)
 
 
@@ -258,7 +260,10 @@ def claude_windows(
             continue
         util, resets, status = win.get("utilization"), win.get("resetsAt"), win.get("status")
         if resets and float(resets) < now:
-            if float(stored["observed_at"]) <= float(resets):
+            # Per window: a later reading of another window says nothing about this one
+            # (an entry saved before windows kept their own time counts as unread).
+            seen = min(float(win.get("observedAt") or 0), float(stored["observed_at"]))
+            if float(seen) <= float(resets):
                 util, status = None, "allowed"  # no reading since that reset
             resets = None  # never show an old reset on a newer reading
         used = None
@@ -488,6 +493,7 @@ def _read_claude_usage(account: str, config_dir: str | None, email: str) -> None
                 "utilization": percent / 100,
                 "resetsAt": resets_at,
                 "status": "rejected" if percent >= 100 or raw.get("locked_reason") else "allowed",
+                "observedAt": time.time(),
             }
         if not incoming:
             note = "Claude returned no plan windows."

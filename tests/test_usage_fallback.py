@@ -493,3 +493,17 @@ def test_writing_role_with_its_own_model_keeps_its_effort() -> None:
     moved = cfg.with_role_model("letter", "codex", "gpt-6-sol", "high")
     assert (moved.provider_for("letter"), moved.model_for("letter")) == ("codex", "gpt-6-sol")
     assert moved.effort_for("letter") == "high"
+
+
+def test_a_later_reading_of_another_window_keeps_an_expired_refusal_expired() -> None:
+    """A 5h refusal past its reset reads as unused even after a 7d event arrives."""
+    past = time.time() - 3600
+    usage.record_claude_limit(
+        {"rateLimitType": "five_hour", "status": "rejected", "utilization": 1.0, "resetsAt": past}
+    )
+    usage._claude["default"]["five_hour"]["observedAt"] = past - 60  # refused before its reset
+    usage.record_claude_limit(
+        {"rateLimitType": "seven_day", "status": "allowed_warning", "resetsAt": time.time() + 9e4}
+    )
+    five = usage.claude_windows().windows[0]
+    assert (five.name, five.used_percent, five.status) == ("5h", None, "allowed")
