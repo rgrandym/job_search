@@ -6,7 +6,11 @@ Stored in `data/search_history.json` (git-ignored, personal data). Every search 
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import threading
+import time
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -21,6 +25,9 @@ if TYPE_CHECKING:
     from src.services.search_service import SearchOutcome, SearchRequest
 
 HISTORY_SIZE = 10
+# Searches, Continue and result clean-up run on different threads: each read-change-save holds
+# this, so one never saves over another's change (user's report 2026-12-02: history emptied).
+_lock = threading.RLock()
 YIELD_SIZE = 200  # searches kept in the source-yield log (it holds counts only)
 # Company feeds report one source per board ("greenhouse:acme"); yield groups them.
 COMPANY_FEEDS = {
@@ -72,14 +79,23 @@ def _entries(ws: Workspace) -> list[dict[str, Any]]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []  # a damaged history is not worth failing a search over
-    return data if isinstance(data, list) else []
+        data = None
+    if isinstance(data, list):
+        return data
+    # A damaged history is not worth failing a search over, but it is set aside, never
+    # saved over: the searches in it may still be recovered by hand.
+    with contextlib.suppress(OSError):
+        path.rename(path.with_name(f"{path.stem}.damaged-{int(time.time())}{path.suffix}"))
+    return []
 
 
 def _save(ws: Workspace, entries: list[dict[str, Any]]) -> None:
+    """Write whole or not at all: a reader never sees a half-written (so "empty") file."""
     path = _path(ws)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(entries, default=str), encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(entries, default=str), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _label(query: SearchQuery, outcome: SearchOutcome) -> str:
@@ -111,7 +127,8 @@ def record(ws: Workspace, req: SearchRequest, outcome: SearchOutcome) -> History
         "request": req.model_dump(mode="json"),
         "outcome": outcome.model_dump(mode="json"),
     }
-    _save(ws, [entry, *_entries(ws)][:HISTORY_SIZE])
+    with _lock:
+        _save(ws, [entry, *_entries(ws)][:HISTORY_SIZE])
     ws.last_models = item.models
     _log_yield(ws, item.id, item.created_at, outcome)
     return item
@@ -203,47 +220,52 @@ def screened_reports(
 
 
 def update(ws: Workspace, entry_id: str, outcome: SearchOutcome) -> None:
-    """Replace a past search's results (after Continue judged the rest), keeping its place."""
-    entries = _entries(ws)
-    for entry in entries:
-        if entry.get("id") == entry_id:
-            entry["outcome"] = outcome.model_dump(mode="json")
-            entry["matches"] = len(outcome.report.matches)
-            entry["screened"] = outcome.report.screened
-            entry["models"] = _models(ws, outcome) or entry.get("models")
-            _log_yield(ws, entry_id, str(entry.get("created_at", "")), outcome)
-    _save(ws, entries)
+    """Replace a past search's results (after Continue judged the rest), keeping its place.
+    Saves only when the search is there: an unreadable history is never saved over."""
+    with _lock:
+        entries = _entries(ws)
+        entry = next((e for e in entries if e.get("id") == entry_id), None)
+        if entry is None:
+            return
+        entry["outcome"] = outcome.model_dump(mode="json")
+        entry["matches"] = len(outcome.report.matches)
+        entry["screened"] = outcome.report.screened
+        entry["models"] = _models(ws, outcome) or entry.get("models")
+        _save(ws, entries)
+    _log_yield(ws, entry_id, str(entry.get("created_at", "")), outcome)
 
 
 def remove_job(ws: Workspace, entry_id: str, job_id: str) -> bool:
     """Drop one posting from a past search's results (the user cleaning up the list)."""
-    entries = _entries(ws)
-    entry = next((e for e in entries if e.get("id") == entry_id), None)
-    if entry is None:
-        return False
-    report = MatchReport.model_validate(entry["outcome"]["report"])
-    if not drop_job(report, job_id):
-        return False
-    entry["outcome"]["report"] = report.model_dump(mode="json")
-    entry["matches"] = len(report.matches)
-    _save(ws, entries)
-    return True
+    with _lock:
+        entries = _entries(ws)
+        entry = next((e for e in entries if e.get("id") == entry_id), None)
+        if entry is None:
+            return False
+        report = MatchReport.model_validate(entry["outcome"]["report"])
+        if not drop_job(report, job_id):
+            return False
+        entry["outcome"]["report"] = report.model_dump(mode="json")
+        entry["matches"] = len(report.matches)
+        _save(ws, entries)
+        return True
 
 
 def remove_job_everywhere(ws: Workspace, job_id: str) -> int:
     """Drop one posting from every retained search (a job the user deleted stays deleted when
     another search is reopened). Returns how many searches held it."""
-    entries = _entries(ws)
-    changed = 0
-    for entry in entries:
-        report = MatchReport.model_validate(entry["outcome"]["report"])
-        if drop_job(report, job_id):
-            entry["outcome"]["report"] = report.model_dump(mode="json")
-            entry["matches"] = len(report.matches)
-            changed += 1
-    if changed:
-        _save(ws, entries)
-    return changed
+    with _lock:
+        entries = _entries(ws)
+        changed = 0
+        for entry in entries:
+            report = MatchReport.model_validate(entry["outcome"]["report"])
+            if drop_job(report, job_id):
+                entry["outcome"]["report"] = report.model_dump(mode="json")
+                entry["matches"] = len(report.matches)
+                changed += 1
+        if changed:
+            _save(ws, entries)
+        return changed
 
 
 def drop_job(report: MatchReport, job_id: str) -> bool:
@@ -258,15 +280,17 @@ def drop_job(report: MatchReport, job_id: str) -> bool:
 
 
 def delete_entry(ws: Workspace, entry_id: str) -> bool:
-    entries = _entries(ws)
-    kept = [e for e in entries if e.get("id") != entry_id]
-    if len(kept) != len(entries):
-        _save(ws, kept)
-    return len(kept) != len(entries)
+    with _lock:
+        entries = _entries(ws)
+        kept = [e for e in entries if e.get("id") != entry_id]
+        if len(kept) != len(entries):
+            _save(ws, kept)
+        return len(kept) != len(entries)
 
 
 def clear(ws: Workspace) -> None:
-    _save(ws, [])
+    with _lock:
+        _save(ws, [])
 
 
 # ------------------------------------------------------------------ source yield

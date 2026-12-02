@@ -118,3 +118,32 @@ def test_deleting_a_result_clears_it_from_every_list_but_the_register(ws: Worksp
     assert search_service.remove_result(ws, "b", None)
     assert ws.saved_jobs() == []
     assert any(e.title == "Scientist b" for e in tracker.register(ws))  # the application stays
+
+
+def test_search_history_is_never_saved_over_by_a_failed_read(ws: Workspace) -> None:
+    """User's report 2026-12-02: the history emptied. Writes are whole or nothing, Continue on a
+    search that cannot be read saves nothing, and a damaged file is set aside, not replaced."""
+    import threading
+
+    from src.jobs.models import SearchQuery
+    from src.services import history
+    from src.services.search_service import SearchOutcome, SearchRequest
+
+    req = SearchRequest(query=SearchQuery())
+    first = history.record(ws, req, SearchOutcome(report=_report(ws, "a"), fetched=1))
+    path = history._path(ws)
+    path.write_text("[{")  # as a reader would have seen a half-written file
+    history.update(ws, first.id, SearchOutcome(report=_report(ws, "b"), fetched=1))
+    assert not path.exists()  # set aside, not saved over as []
+    assert list(path.parent.glob("search_history.damaged-*.json"))
+
+    def add() -> None:
+        history.record(ws, req, SearchOutcome(report=_report(ws, "c"), fetched=1))
+
+    threads = [threading.Thread(target=add) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(history.list_history(ws)) == 8  # no search lost to another's save
+    assert not list(path.parent.glob(".search_history.json.*.tmp"))
