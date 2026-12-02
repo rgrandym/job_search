@@ -13,7 +13,8 @@ the search pipeline calls for the shortlist alone. Every board is rate-limited p
 
 LinkedIn is read without robots.txt (it disallows every crawler) but slowly: one request per
 `linkedin_delay_s`, at most `linkedin_max_pages` pages per term and `linkedin_max_details`
-postings opened per search, and at most `linkedin_max_search_requests` search pages in all.
+postings opened per search, and at most `linkedin_max_search_requests` search pages in all
+(plus `linkedin_remote_search_requests` for the one remote search, `fetch_remote`).
 When LinkedIn asks to slow down (HTTP 429/999) it waits (Retry-After, else
 `linkedin_cooldown_s`) and resumes, at most `linkedin_max_cooldowns` times. The others are read
 within their robots.txt; Totaljobs disallows paging a radius search, so only page 1 is read.
@@ -36,10 +37,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from src.core.config import Settings, get_settings
 from src.cv.models import WorkArrangement
+from src.jobs.countries import EUROPE
 from src.jobs.models import JobPosting, SearchQuery
 from src.jobs.sources.base import (
     HttpFetcher,
     SourceError,
+    country_code,
     extract_jsonld_jobs,
     html_to_text,
     infer_arrangement,
@@ -90,6 +93,16 @@ def _search_places(query: SearchQuery) -> list[str]:
     return query.place_names() or ["United Kingdom"]
 
 
+def remote_place(countries: list[str]) -> str:
+    """The one LinkedIn place covering every remote country: the country itself, "Europe" when
+    all are European, else "Worldwide". UNVERIFIED: the region names are LinkedIn's own
+    location suggestions, not checked against a live guest-search response."""
+    if len(countries) == 1:
+        return countries[0]
+    codes = {country_code(c) for c in countries}
+    return "Europe" if codes and codes <= EUROPE else "Worldwide"
+
+
 def _first(pattern: str, text: str) -> str:
     match = re.search(pattern, text, re.S)
     return html_to_text(match.group(1)) if match else ""
@@ -113,12 +126,14 @@ class LinkedInSource:
         self.errors: dict[str, str] = {}
         self._details = 0
         self._searches = 0
+        self._search_cap = self.settings.linkedin_max_search_requests
         self._cooldowns = 0
         self._refused = False
 
     def fetch(self, query: SearchQuery) -> list[JobPosting]:
         self.errors, self._details, self._searches, self._refused = {}, 0, 0, False
         self._cooldowns = 0
+        self._search_cap = self.settings.linkedin_max_search_requests
         jobs: dict[str, JobPosting] = {}
         per_search, cap = query.search_budget()
         pages = min(self.settings.linkedin_max_pages, -(-per_search // LINKEDIN_PAGE))
@@ -138,6 +153,22 @@ class LinkedInSource:
             raise SourceError(self.errors.get("search", "LinkedIn refused the search"))
         return list(jobs.values())[:cap]
 
+    def fetch_remote(self, query: SearchQuery) -> list[JobPosting]:
+        """Remote postings for every remote country in one search per term, through LinkedIn's
+        own remote filter (`SearchQuery.remote_pass`, user's decision 2026-12-02: never
+        country by country). Run after `fetch`, it keeps that search's waits and refusals and
+        adds only `linkedin_remote_search_requests` pages: one per term, the first terms first.
+        The pre-filter keeps the postings from the chosen countries."""
+        self._search_cap = self._searches + self.settings.linkedin_remote_search_requests
+        place = remote_place(query.remote_countries or [query.country or "United Kingdom"])
+        jobs: dict[str, JobPosting] = {}
+        for term in query.search_terms():
+            if self._refused or self._searches >= self._search_cap:
+                break
+            for job in self._search(term, place, "remote", query, 1):
+                jobs.setdefault(job.id, job)
+        return list(jobs.values())
+
     def _search(
         self,
         term: str,
@@ -155,7 +186,7 @@ class LinkedInSource:
             params["f_WT"] = LINKEDIN_WORKPLACE[mode]
         found: list[JobPosting] = []
         for page in range(pages):
-            if self._searches >= self.settings.linkedin_max_search_requests:
+            if self._searches >= self._search_cap:
                 break  # keep LinkedIn's patience for opening the shortlisted postings
             self._searches += 1
             try:

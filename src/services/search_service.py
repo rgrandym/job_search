@@ -29,7 +29,14 @@ from src.core.config import Settings
 from src.core.llm import UsageSink
 from src.core.llm.calls import call_group, cancel_group, clear_group
 from src.core.llm_provider import LLMError
-from src.jobs.fetcher import ALL_SOURCES, JobSource, build_sources, dedupe, fetch_all
+from src.jobs.fetcher import (
+    ALL_SOURCES,
+    REMOTE_SEARCH_SOURCES,
+    JobSource,
+    build_sources,
+    dedupe,
+    fetch_all,
+)
 from src.jobs.matcher import JobMatcher, build_profile
 from src.jobs.models import (
     JobPosting,
@@ -1402,6 +1409,9 @@ def _source_task(name: str, query: SearchQuery) -> str:
         titles = ", ".join(query.titles) or "any title"
         where = "; ".join(query.place_names()) or "any location"
         radius = f" ±{query.distance_miles} mi" if query.locations and query.distance_miles else ""
+        if query.remote_pass() is not None and name in REMOTE_SEARCH_SOURCES:
+            countries = query.remote_countries or [query.country or "any country"]
+            radius += f", then one remote search ({', '.join(countries)})"
         return f"searching {titles} in {where}{radius}"
     if name == "gmail_alerts":
         if query.sources == ["gmail_alerts"]:

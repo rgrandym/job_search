@@ -183,6 +183,11 @@ export interface SearchQuery {
   seniority_min?: number | null;
   seniority_max?: number | null;
   work_arrangements: WorkArrangement[];
+  /** Also search the whole country for remote postings, whatever the radius, and never
+   *  exclude one for its arrangement. */
+  include_remote?: boolean;
+  /** Countries a remote posting may be done from, several allowed; empty = any country. */
+  remote_countries?: string[];
   /** Only postings from the last N days (1 = 24 h); null = any time. Undated postings are kept. */
   posted_within_days?: number | null;
   sources: string[];

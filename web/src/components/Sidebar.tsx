@@ -8,6 +8,7 @@ import { useSearchRunner } from "../lib/useSearchRunner";
 import { EMPTY_QUERY, useSearch } from "../stores/searchStore";
 import { useFindJob } from "../stores/findJobStore";
 import { AreaThresholds } from "./AreaThresholds";
+import { RemoteCountries } from "./RemoteCountries";
 import { SourcePicker } from "./SourcePicker";
 import { ProfileDetails } from "./ProfileDetails";
 import { SummaryDialog } from "./SummaryDialog";
@@ -50,6 +51,7 @@ function cvFileError(file: File): string | null {
 export function Sidebar({ state, onShowSummary }: { state: AppState | undefined; onShowSummary: (key?: string) => void }) {
   const s = useSearch();
   const q = s.query;
+  const remoteCountries = q.remote_countries ?? [];
   const qc = useQueryClient();
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadedName, setUploadedName] = useState<string | null>(null);
@@ -501,6 +503,18 @@ export function Sidebar({ state, onShowSummary }: { state: AppState | undefined;
             </select>
           </Field>
         </div>
+        <Toggle
+          checked={q.include_remote ?? false}
+          disabled={!q.locations.length && !remoteCountries.some((c) => c !== q.country)}
+          onChange={(v) => s.setQuery({ include_remote: v })}
+          label="Include remote jobs"
+          title="Also run one remote search (on LinkedIn, whose own remote filter does it) covering every country under Remote jobs from (else the search country), and never set a remote posting aside for being outside the radius. Needs a city, or a remote country other than the search country."
+        />
+        <RemoteCountries
+          value={remoteCountries}
+          countries={COUNTRIES}
+          onChange={(remote_countries) => s.setQuery({ remote_countries })}
+        />
         <Field label="Date posted">
           <select
             className="input"

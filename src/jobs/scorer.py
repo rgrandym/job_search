@@ -17,6 +17,7 @@ import re
 from datetime import date
 
 from src.core.config import ScoringWeights, get_settings
+from src.jobs.countries import remote_country_ok
 from src.jobs.models import LANGUAGE_LEVELS, CandidateProfile, JobPosting, ScoreBreakdown
 from src.tools.search_tools import (
     confirms,
@@ -137,6 +138,14 @@ def _has_skill(profile: CandidateProfile, skill: str) -> bool:
     return normalize_skill(skill) in profile.skills or mentions(profile.text, skill)
 
 
+def _wrong_arrangement(profile: CandidateProfile, job: JobPosting) -> bool:
+    """Whether the job's arrangement is one the user does not accept. With "include remote"
+    asked for, a remote posting is always accepted: that is what the option means."""
+    if profile.include_remote and job.work_arrangement == "remote":
+        return False
+    return bool(profile.work_arrangements) and job.work_arrangement not in profile.work_arrangements
+
+
 # ------------------------------------------------------------------ exclusions
 
 
@@ -157,8 +166,16 @@ def hard_exclusions(
     if missing_certs and profile.cv_based:
         reasons.append(f"missing required certification(s): {', '.join(missing_certs)}")
 
-    if profile.work_arrangements and job.work_arrangement not in profile.work_arrangements:
+    if _wrong_arrangement(profile, job):
         reasons.append(f"work arrangement '{job.work_arrangement}' not accepted")
+
+    if job.work_arrangement == "remote" and not remote_country_ok(
+        job.location, profile.remote_countries
+    ):
+        reasons.append(
+            f"remote from {job.location}: not in the remote countries chosen "
+            f"({', '.join(profile.remote_countries)})"
+        )
 
     if job.work_arrangement != "remote" and not profile.willing_to_relocate:
         if profile.locations and location_match(profile.locations, job) == 0.0:
@@ -318,7 +335,7 @@ def score_experience(profile: CandidateProfile, job: JobPosting) -> float:
 
 def score_location(profile: CandidateProfile, job: JobPosting) -> float:
     """Work-arrangement and geography alignment."""
-    if profile.work_arrangements and job.work_arrangement not in profile.work_arrangements:
+    if _wrong_arrangement(profile, job):
         return 0.0
     if job.work_arrangement == "remote" or not profile.locations:
         return 1.0

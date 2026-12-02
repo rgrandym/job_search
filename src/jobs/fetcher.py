@@ -131,6 +131,14 @@ class JobSource(Protocol):
         ...
 
 
+#: Sources that ask the site itself for remote postings (LinkedIn's workplace filter). Only
+#: they run the remote search (`SearchQuery.remote_pass`): a board without such a
+#: filter would read every posting in the country to keep the few its cards call remote, which
+#: made searches far longer (user's report 2026-12-02). Other boards' remote postings still come
+#: through their radius search, and company feeds state each posting's own arrangement.
+REMOTE_SEARCH_SOURCES = frozenset({"linkedin_search"})
+
+
 class JsonFileSource:
     """Postings from a local JSON array (e.g. a previous `fetch` run or an export)."""
 
@@ -254,6 +262,7 @@ def fetch_all(
     for src in sources:
         try:
             found = [j for j in src.fetch(query) if query.is_recent(j)]
+            found += _remote_pass(src, query)
             jobs += found
             if counts is not None:
                 counts[src.name] = counts.get(src.name, 0) + len(found)
@@ -261,6 +270,19 @@ def fetch_all(
             errors[src.name] = str(exc)
         errors.update({f"{src.name}:{k}": v for k, v in getattr(src, "errors", {}).items()})
     return dedupe(jobs), errors
+
+
+def _remote_pass(src: JobSource, query: SearchQuery) -> list[JobPosting]:
+    """The one remote search (user's decisions 2026-11-26, 2026-12-02), only on a source that
+    filters remote postings itself (`REMOTE_SEARCH_SOURCES`), through its `fetch_remote` when it
+    has one. Only remote postings are kept; the remote-country check runs in the pre-filter.
+    A failure here is the source's own and is reported by the caller."""
+    remote = query.remote_pass()
+    if remote is None or src.name not in REMOTE_SEARCH_SOURCES:
+        return []
+    search = getattr(src, "fetch_remote", None)
+    found = search(remote) if callable(search) else src.fetch(remote)
+    return [j for j in found if j.work_arrangement == "remote" and query.is_recent(j)]
 
 
 def json_schema() -> dict[str, Any]:
@@ -287,6 +309,16 @@ def main() -> None:
     f.add_argument("--distance", type=int, default=25, help="Miles from location")
     f.add_argument("--salary-min", type=int, default=None)
     f.add_argument("--remote-only", action="store_true")
+    f.add_argument(
+        "--include-remote",
+        action="store_true",
+        help="Also search the whole country for remote jobs, whatever the radius",
+    )
+    f.add_argument(
+        "--remote-countries",
+        default="",
+        help="Comma-separated countries remote jobs may be based in (default: any)",
+    )
     f.add_argument("--posted-within", type=int, default=None, help="Days (1 = last 24 h)")
     f.add_argument("--limit", type=int, default=200)
     f.add_argument("--sources", default=",".join(ALL_SOURCES))
@@ -304,6 +336,8 @@ def main() -> None:
         distance_miles=args.distance,
         salary_min=args.salary_min,
         work_arrangements=["remote"] if args.remote_only else [],
+        include_remote=args.include_remote,
+        remote_countries=[c.strip() for c in args.remote_countries.split(",") if c.strip()],
         posted_within_days=args.posted_within,
         limit=args.limit,
     )

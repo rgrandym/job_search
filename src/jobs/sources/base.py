@@ -40,29 +40,55 @@ UNAVAILABLE_PREFIX = "site unavailable"
 
 class SiteUnavailable(SourceError):
     """The host answered, but with a maintenance page instead of results: nothing to fix here
-    and nothing to retry now (jobs.ac.uk, 2026-11-23: a site rebuild behind CloudFront 500s)."""
+    and nothing to retry now (jobs.ac.uk, 2026-11-23: a site rebuild behind CloudFront 500s;
+    NHS Jobs, 2026-11-26: a "planned downtime" page served 200 for every URL)."""
 
 
 _MAINTENANCE_RE = re.compile(
     r"currently unavailable|temporarily unavailable|under (?:going )?maintenance"
     r"|down for maintenance|scheduled maintenance|back (?:again )?soon"
-    r"|site is being (?:updated|upgraded)|service unavailable",
+    r"|site is being (?:updated|upgraded)|service unavailable"
+    r"|(?:planned|unplanned) downtime|technical (?:issue|difficulties)"
+    r"|request could not be satisfied",
     re.IGNORECASE,
 )
+#: A page's own title and first headings: what a maintenance page announces itself in. Its
+#: body is not read, so a posting that merely mentions downtime is never mistaken for one.
+_HEADING_RE = re.compile(r"<(title|h1|h2)[^>]*>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+_BODY_LIMIT = 20_000
+
+
+def _body(resp: httpx.Response) -> str | None:
+    """The start of an HTML response's text, or None when it is not readable HTML."""
+    if "html" not in resp.headers.get("content-type", "").lower():
+        return None
+    try:
+        return resp.text[:_BODY_LIMIT]
+    except (UnicodeDecodeError, httpx.ResponseNotRead):
+        return None
 
 
 def maintenance_page(resp: httpx.Response) -> bool:
-    """Whether a failed response is the site's own "we are down" page: a 5xx whose short HTML
-    body says so. A long page, or any other status, is a real failure."""
+    """Whether a failed response is the site's own "we are down" page: a 503 (the status means
+    exactly that), or another 5xx whose short HTML body says so."""
     if not 500 <= resp.status_code < 600:
         return False
-    if "html" not in resp.headers.get("content-type", "").lower():
-        return resp.status_code == 503
-    try:
-        body = resp.text[:20_000]
-    except (UnicodeDecodeError, httpx.ResponseNotRead):
+    if resp.status_code == 503:
+        return True
+    body = _body(resp)
+    if body is None:
         return False
     return bool(_MAINTENANCE_RE.search(html_to_text(body)))
+
+
+def maintenance_notice(resp: httpx.Response) -> bool:
+    """Whether a response that succeeded is a maintenance page rather than content: an HTML
+    page whose title or heading says the service is down. Hosts that answer 200 for every URL
+    while they are down (NHS Jobs, 2026-11-26) would otherwise read as a broken adapter."""
+    body = _body(resp)
+    if body is None:
+        return False
+    return any(_MAINTENANCE_RE.search(html_to_text(m.group(2))) for m in _HEADING_RE.finditer(body))
 
 
 def site_unavailable(detail: str | None) -> bool:
@@ -110,15 +136,19 @@ def slow_down_status(exc: Exception) -> tuple[int, float | None] | None:
     return status, float(after) if after.strip().isdigit() else None
 
 
+def _site_down(url: str, status: int) -> SiteUnavailable:
+    """The error for a host that answered with its own maintenance page."""
+    host = urlsplit(url).netloc or url
+    return SiteUnavailable(
+        f"{UNAVAILABLE_PREFIX}: {host} served a maintenance page (HTTP {status}); try again later"
+    )
+
+
 def _request_error(method: str, url: str, exc: httpx.HTTPError) -> SourceError:
     """The error for a failed request: `SiteUnavailable` when the host served its own
     maintenance page, otherwise a plain `SourceError` carrying the reason."""
     if isinstance(exc, httpx.HTTPStatusError) and maintenance_page(exc.response):
-        host = urlsplit(url).netloc or url
-        return SiteUnavailable(
-            f"{UNAVAILABLE_PREFIX}: {host} served a maintenance page "
-            f"(HTTP {exc.response.status_code}); try again later"
-        )
+        return _site_down(url, exc.response.status_code)
     return SourceError(f"{method} {url} failed: {exc}")
 
 
@@ -160,6 +190,8 @@ class HttpFetcher:
         except httpx.HTTPError as exc:
             _check_stopped()
             raise _request_error("GET", url, exc) from exc
+        if maintenance_notice(resp):
+            raise _site_down(url, resp.status_code)
         return resp
 
     def post(self, url: str, *, check_robots: bool = False, **kwargs: Any) -> httpx.Response:
@@ -176,6 +208,8 @@ class HttpFetcher:
         except httpx.HTTPError as exc:
             _check_stopped()
             raise _request_error("POST", url, exc) from exc
+        if maintenance_notice(resp):
+            raise _site_down(url, resp.status_code)
         return resp
 
     def _wait_turn(self, host: str) -> None:

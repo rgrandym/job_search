@@ -37,7 +37,7 @@ senior recruiter against an evidence-based **profile summary** of the candidate.
 ## 1. Capture (search filters)
 
 `SearchQuery` = the UI form: `titles`, `keywords`, `locations`, `distance_miles`, `salary_min`,
-`salary_max`, optional `seniority_min` / `seniority_max`, `work_arrangements`,
+`salary_max`, optional `seniority_min` / `seniority_max`, `work_arrangements`, `include_remote`, `remote_countries`,
 `posted_within_days`, `sources`, `exclude_boards`.
 
 **Source picker.** `fetcher.SOURCE_CATALOG` gives every selectable source a label and a
@@ -54,6 +54,36 @@ one row per `CompanyBoard.key`); boards switched off go in `SearchQuery.exclude_
 - Local sources (inbox, demo, Biotechnology Jobs) apply a loose recall filter (`is_relevant`):
   title-family overlap (abbreviations expanded: "Sr. ML Eng" = "senior machine learning
   engineer") or any keyword.
+
+**Include remote jobs** (`include_remote`, the sidebar toggle under Radius; user's decisions
+2026-11-26, 2026-12-02). A radius search never returns a remote posting based elsewhere, so a
+source that can ask the site itself for remote postings (`fetcher.REMOTE_SEARCH_SOURCES`:
+LinkedIn, through its workplace filter) runs **one** more search for remote postings, with no
+city and no radius, covering every country under **Remote jobs from** at once, never country
+by country (`SearchQuery.remote_pass()`, run by `fetcher._remote_pass`). LinkedIn's
+`fetch_remote` asks for one place (`public_boards.remote_place`: the country when one is
+chosen, "Europe" when all are European, else "Worldwide"), one page per term, the first terms
+first, within `linkedin_remote_search_requests` (8 pages), keeping the main search's waits and
+refusals; the remote-country check in the pre-filter keeps the chosen countries. Only `remote`
+postings are kept from it. Sources without a remote filter (Reed and Adzuna's APIs have none;
+CV-Library, Totaljobs and NHS Jobs as read here) get no second search: it would read every
+posting in the country for each term to keep the few its cards call remote (user's report
+2026-12-02: searches ran far longer). Their remote postings still come through the radius
+search, and company feeds state each posting's own arrangement. With no city set and no
+remote country beyond the search country, the first search already covered it and none runs.
+A remote posting is then never excluded for its arrangement or its distance
+(`scorer._wrong_arrangement`, and `places.check_area` already skips remote), while an onsite
+job outside the radius is still excluded. The option is off by default and needs at least one
+city, or a remote country other than the search country.
+
+**Remote jobs from** (`remote_countries`, user's decision 2026-12-02): the countries a remote
+posting may be done from, several at once; empty = any country (the behaviour before). It
+applies to every remote posting from every source, company feeds included. A remote posting
+whose stated location names only countries or regions none of them is in is excluded
+(`countries.remote_country_ok`; regions expand: "EMEA" and "Europe" include the UK, "LATAM"
+does not; "Worldwide"/"Anywhere" always pass; a US state or Canadian province counts as its
+country). A location naming no country is kept, and the job_matcher's constraint line names the
+countries so the advert's own wording ("must be based in the US") is judged there.
 
 **Date posted** (`posted_within_days`: 1 = last 24 h, 3, 7, 14, 30; null = any time) is
 applied in `fetch_all` to every source, and before limits in the local feeds. Adzuna receives
@@ -156,11 +186,16 @@ on Danaher's), so a cover letter names the right employer.
 - Most small biotechs have no readable feed (they post on LinkedIn): expect about one in
   fifteen to be found.
 
-**A host that is down for maintenance** (a 5xx whose own short page says "currently
-unavailable", "back soon", ...) is reported `skipped: site unavailable: <host> served a
-maintenance page (HTTP n); try again later`, not `failed` (`base.maintenance_page`,
-`SiteUnavailable`, `base.site_unavailable`, `search_service._source_report`; user's decision
-2026-11-23). Nothing is broken in the adapter, so the detail says so instead of quoting a
+**A host that is down for maintenance** is reported `skipped: site unavailable: <host> served
+a maintenance page (HTTP n); try again later`, not `failed` (`base.maintenance_page`,
+`base.maintenance_notice`, `SiteUnavailable`, `base.site_unavailable`,
+`search_service._source_report`; user's decision 2026-11-23). Three shapes count: **503**
+(the status means exactly that, whatever the body says — jobs.ac.uk serves one behind a
+CloudFront "503 ERROR" page), another **5xx** whose own short page says "currently
+unavailable", "back soon", ... , and a **200** whose HTML title or heading says the service is
+down (NHS Jobs, 2026-11-26: a "planned downtime" page answered 200 for every URL, `robots.txt`
+included, so its XML parser reported a syntax error instead). Only a page's own title and
+headings are read for the 200 case, so a posting that merely mentions downtime stays content. Nothing is broken in the adapter, so the detail says so instead of quoting a
 stack of HTTP text; `transient` does not retry it within the search, and the retry button
 still offers it, since the site comes back.
 
@@ -221,7 +256,8 @@ name (`search_tools.same_employer`: "IQVIA" = "Iqvia IES UK Limited").
 | --- | --- |
 | Closed | `closes_at` (JSON-LD `validThrough`, Reed `expirationDate`, jobs.ac.uk "Closes", NHS `closeDate`) is before today |
 | Certification | A `required_certifications` entry the candidate doesn't hold (CV searches only) |
-| Work arrangement | Not in the filter's / CV's accepted arrangements |
+| Work arrangement | Not in the filter's / CV's accepted arrangements. With **Include remote jobs** on, a `remote` posting is always accepted (`scorer._wrong_arrangement`) |
+| Remote country | A `remote` posting whose location names only countries or regions outside **Remote jobs from** (`remote_countries`; empty = any; `countries.remote_country_ok`). No country named: kept |
 | Location | Non-remote, no relocation, and the advert's stated place is (a) in a **known different country**, or (b) measured **outside the radius** or **abroad** (`places.check_area`, UK searches with a radius around a town: each stated town is looked up once on postcodes.io and remembered in `data/places.json`; exact name, the most significant settlement type, hamlets ignored; one stated place in reach keeps it; a town with no UK place of that name is abroad). Remote postings, postings with no location, a county or region (`places.UK_AREAS`), a name only hamlets answer to, or a failed lookup are kept (the advert does not say where). Feeds that state a country add it to the town (Workable, Ashby's address: "Boston, Massachusetts, United States"; not for a posting with secondary locations) |
 | Salary | The job's known maximum is below the salary floor (never an estimated salary: `salary_maybe_estimated`) |
 | Seniority | Only when the user sets a minimum or maximum job level in the sidebar. With both unset, no role is excluded for its level, whatever title the CV currently holds. The job_matcher still judges scope and fit. |

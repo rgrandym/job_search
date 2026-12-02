@@ -445,11 +445,16 @@ def _constraints(
     parts = [f"candidate base: {base}"] if base else []
     if query is not None:
         if query.locations:
-            parts.append(
-                f"locations: {'; '.join(query.place_names())} (within {query.distance_miles} mi)"
-            )
+            where = "; ".join(query.place_names())
+            radius = f"locations: {where} (within {query.distance_miles} mi)"
+            if query.include_remote:
+                radius += ", or remote" if query.remote_countries else ", or remote anywhere"
+            parts.append(radius)
         elif query.country:
             parts.append(f"country: {query.country}")
+        if query.remote_countries:
+            countries = ", ".join(query.remote_countries)
+            parts.append(f"remote postings only if they can be done from: {countries}")
         if query.work_arrangements:
             parts.append(f"arrangements: {', '.join(query.work_arrangements)}")
         if query.salary_min or query.salary_max:

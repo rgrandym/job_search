@@ -718,3 +718,19 @@ def ws(settings: Settings, master_cv: MasterCV, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(w, "structured", lambda role="worker", *_: llm)
     monkeypatch.setattr(w, "llm_ready", lambda: True)
     return w
+
+
+def test_matcher_is_told_which_countries_remote_postings_may_come_from() -> None:
+    from src.jobs.screener import _constraints
+
+    query = SearchQuery(
+        country="United Kingdom",
+        locations=["Oxford"],
+        include_remote=True,
+        remote_countries=["United Kingdom", "Spain"],
+    )
+    constraints = _constraints(query, languages=[])
+    assert "or remote anywhere" not in constraints
+    assert "remote postings only if they can be done from: United Kingdom, Spain" in constraints
+    anywhere = _constraints(query.model_copy(update={"remote_countries": []}), languages=[])
+    assert "or remote anywhere" in anywhere

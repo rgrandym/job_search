@@ -150,6 +150,8 @@ def apply_query(profile: CandidateProfile, query: SearchQuery) -> CandidateProfi
         update["locations"] = query.place_names()
     if query.work_arrangements:
         update["work_arrangements"] = query.work_arrangements
+    update["include_remote"] = query.include_remote
+    update["remote_countries"] = query.remote_countries
     if query.salary_min:
         update["salary_min"] = float(query.salary_min)
     update["seniority_min"] = query.seniority_min
@@ -170,6 +172,8 @@ def profile_from_query(query: SearchQuery) -> CandidateProfile:
         seniority_level=seniority_level(query.titles[0]) if query.titles else DEFAULT_LEVEL,
         locations=query.place_names(),
         work_arrangements=query.work_arrangements,
+        include_remote=query.include_remote,
+        remote_countries=query.remote_countries,
         salary_min=float(query.salary_min) if query.salary_min else None,
         seniority_min=query.seniority_min,
         seniority_max=query.seniority_max,

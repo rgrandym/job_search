@@ -16,6 +16,8 @@ export const EMPTY_QUERY: SearchQuery = {
   seniority_min: null,
   seniority_max: null,
   work_arrangements: [],
+  include_remote: false,
+  remote_countries: [],
   posted_within_days: null,
   sources: [],
   exclude_boards: [],

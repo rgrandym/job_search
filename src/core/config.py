@@ -149,6 +149,11 @@ class Settings(BaseSettings):
     linkedin_max_search_requests: int = Field(
         12, ge=1, description="Search result pages per search, over all terms and places"
     )
+    # The remote searches (one per remote country) share one small allowance on top of it:
+    # one page per term, the most important terms first, taking turns across the countries.
+    linkedin_remote_search_requests: int = Field(
+        8, ge=0, description="Search result pages for remote jobs per search, over all countries"
+    )
     # When LinkedIn asks to slow down (429/999), wait and resume instead of giving up.
     linkedin_cooldown_s: float = Field(30.0, ge=0, description="Wait after a 429 (or Retry-After)")
     linkedin_max_cooldowns: int = Field(4, ge=0, description="Waits per search before giving up")

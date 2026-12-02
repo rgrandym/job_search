@@ -31,6 +31,7 @@ from src.jobs.sources.public_boards import (
     annual_salary,
     parse_jobs_ac_uk,
     parse_linkedin_cards,
+    remote_place,
 )
 
 
@@ -118,6 +119,44 @@ def test_linkedin_search_pages_are_capped_to_leave_room_for_postings(settings: S
     source = LinkedInSource(HttpFetcher(capped, _client(handler)), capped)
     source.fetch(SearchQuery(titles=["Chemist", "Biologist", "Physicist"]))
     assert len(pages) == 4 and "search" not in source.errors  # a budget, not a refusal
+
+
+def test_linkedin_runs_one_remote_search_for_every_country(settings: Settings) -> None:
+    """One remote search covering the chosen countries, through LinkedIn's remote filter, one
+    page per term within `linkedin_remote_search_requests`; the main search's allowance and
+    errors are left alone (user's decision 2026-12-02: never country by country)."""
+    asked: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        asked.append((params["keywords"], params["location"], params.get("f_WT")))
+        start = int(params["start"])
+        return httpx.Response(200, text="".join(_card(start + i, "Scientist") for i in range(10)))
+
+    capped = settings.model_copy(
+        update={"linkedin_max_search_requests": 2, "linkedin_remote_search_requests": 2}
+    )
+    source = LinkedInSource(HttpFetcher(capped, _client(handler)), capped)
+    query = SearchQuery(
+        titles=["Chemist", "Biologist", "Physicist"],
+        country="United Kingdom",
+        locations=["Oxford"],
+        include_remote=True,
+        remote_countries=["United Kingdom", "Spain"],
+    )
+    source.fetch(query)
+    remote = query.remote_pass()
+    assert remote is not None
+    jobs = source.fetch_remote(remote)
+    assert asked[2:] == [("Chemist", "Europe", "2"), ("Biologist", "Europe", "2")]
+    assert jobs and all(j.work_arrangement == "remote" for j in jobs)
+    assert "search" not in source.errors
+
+
+def test_linkedin_remote_place_covers_the_chosen_countries() -> None:
+    assert remote_place(["Spain"]) == "Spain"
+    assert remote_place(["United Kingdom", "Germany"]) == "Europe"
+    assert remote_place(["United Kingdom", "United States"]) == "Worldwide"
 
 
 def test_linkedin_waits_when_asked_to_slow_down_then_resumes(
@@ -769,3 +808,59 @@ def test_jobs_ac_uk_genuine_no_results_page_is_not_a_failure(settings: Settings)
 
     source = JobsAcUkSource(HttpFetcher(settings, _client(handler)), settings)
     assert source.fetch(SearchQuery(titles=["Technician"])) == []
+
+
+JOBS_AC_UK_503 = """<!doctype html><html><head><title>503 ERROR</title></head><body>
+<h1>503 ERROR</h1><p>The request could not be satisfied.</p></body></html>"""
+
+NHS_DOWNTIME = """<!doctype html><html lang=en><head>
+<title>NHS Jobs: Training website planned downtime</title></head><body>
+<h1>NHS Jobs: Planned downtime</h1>
+<p>The NHS Jobs service is currently unavailable between 7am-9:30am due to planned downtime.
+This is as a result of technical improvements that are taking place.</p></body></html>"""
+
+
+def test_a_503_is_the_site_being_down_whatever_its_body_says(settings: Settings) -> None:
+    """503 means "service unavailable": jobs.ac.uk served one behind a CloudFront error page
+    whose words no maintenance wording matched, and the search called the source broken."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text=JOBS_AC_UK_503, headers={"content-type": "text/html"})
+
+    source = JobsAcUkSource(HttpFetcher(settings, _client(handler)), settings)
+    with pytest.raises(SiteUnavailable) as caught:
+        source.fetch(SearchQuery(titles=["Principal Scientist"]))
+    detail = str(caught.value)
+    assert site_unavailable(detail) and "www.jobs.ac.uk" in detail and "HTTP 503" in detail
+    assert not transient(caught.value)
+
+
+def test_a_maintenance_page_served_with_200_is_the_site_being_down(settings: Settings) -> None:
+    """NHS Jobs answered 200 with its "planned downtime" page for every URL, so the XML parser
+    reported a syntax error. A success whose title says the service is down is a skip."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=NHS_DOWNTIME, headers={"content-type": "text/html"})
+
+    source = NHSJobsSource(HttpFetcher(settings, _client(handler)), settings)
+    with pytest.raises(SiteUnavailable) as caught:
+        source.fetch(SearchQuery(titles=["Scientist"]))
+    detail = str(caught.value)
+    assert site_unavailable(detail) and "www.jobs.nhs.uk" in detail and "HTTP 200" in detail
+    assert not transient(caught.value)
+
+
+def test_a_posting_that_mentions_downtime_is_still_read(settings: Settings) -> None:
+    """Only a page's own title or headings are read for this, so a posting whose text happens
+    to say "currently unavailable" is content, not an outage."""
+    page = (
+        "<html><head><title>Research Technician - University of Leeds</title></head><body>"
+        "<h1>Research Technician</h1><p>The salary scale is currently unavailable online; "
+        "please contact HR.</p></body></html>"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=page, headers={"content-type": "text/html"})
+
+    fetcher = HttpFetcher(settings, _client(handler))
+    assert "Research Technician" in fetcher.get("https://example.com/job/1").text

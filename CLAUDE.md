@@ -418,7 +418,8 @@ Personal job-search tool: public job pages may be read, within reason.
 - **Public job boards** (`sources/public_boards.py`): LinkedIn's logged-out job search, Totaljobs,
   jobs.ac.uk, NHS Jobs. List result cards per search; open full postings only in `enrich` (the
   shortlist). LinkedIn ignores robots.txt but is slow (`linkedin_delay_s`), capped
-  (`linkedin_max_pages`, `linkedin_max_details`, `linkedin_max_search_requests`) and waits when asked to slow down (429/999, honouring Retry-After; `linkedin_cooldown_s`, at most `linkedin_max_cooldowns` per search) and only then gives up; the
+  (`linkedin_max_pages`, `linkedin_max_details`, `linkedin_max_search_requests`,
+  `linkedin_remote_search_requests` for the remote-country searches) and waits when asked to slow down (429/999, honouring Retry-After; `linkedin_cooldown_s`, at most `linkedin_max_cooldowns` per search) and only then gives up; the
   others stay within their robots.txt.
 - **Headless Chrome (user's decision, 2026-10-07; silent, 2026-10-12):** a shortlisted posting
   still too thin to check its requirements may be opened in headless Chrome. On macOS that is

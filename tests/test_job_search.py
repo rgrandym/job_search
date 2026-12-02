@@ -16,7 +16,7 @@ from src.core.config import ScoringWeights, Settings
 from src.core.llm_provider import HashingEmbedder, cosine
 from src.cv.models import Experience, MasterCV
 from src.jobs import fetcher, scorer
-from src.jobs.matcher import JobMatcher, build_profile, years_of_experience
+from src.jobs.matcher import JobMatcher, build_profile, profile_from_query, years_of_experience
 from src.jobs.models import JobPosting, SearchQuery
 from src.jobs.sources.base import HttpFetcher, SourceError, extract_jsonld_jobs, posting_from_jsonld
 from src.jobs.sources.companies import CompanyBoard, CompanyCareersSource
@@ -859,3 +859,204 @@ def test_a_site_down_for_maintenance_is_skipped_not_failed_and_stays_retryable()
 
     broken = search_service._source_report(sources, {}, {"jobs_ac_uk": "GET /search/ failed"}, {})
     assert broken[0].status == "failed" and not search_service._unavailable(broken[0])
+
+
+# ------------------------------------------------------------------ include remote jobs
+
+
+class _PlaceBoard:
+    """A board whose search is tied to a place and that can ask for remote postings, as
+    LinkedIn's is: a radius search returns only local jobs, a country-wide one also the remote
+    posting based elsewhere."""
+
+    name = "linkedin_search"
+
+    def __init__(self) -> None:
+        self.searches: list[tuple[list[str], int | None]] = []
+
+    def fetch(self, query: SearchQuery) -> list[JobPosting]:
+        self.searches.append((list(query.locations), query.distance_miles))
+        local = JobPosting(
+            id="reed:1", title="Scientist", company="Acme", location="Oxford", source="reed"
+        )
+        if query.locations:
+            return [local]
+        return [
+            local,
+            JobPosting(
+                id="reed:2",
+                title="Scientist (Remote)",
+                company="Far Co",
+                location="Edinburgh",
+                work_arrangement="remote",
+                source="reed",
+            ),
+            JobPosting(
+                id="reed:3",
+                title="Scientist",
+                company="Other Co",
+                location="Edinburgh",
+                source="reed",
+            ),
+        ]
+
+
+def test_include_remote_searches_the_country_again_for_remote_jobs_only() -> None:
+    """With "include remote" on, a place-filtered board is searched a second time with no city
+    and no radius, and only remote postings are kept from it (user's decision 2026-11-26)."""
+    board = _PlaceBoard()
+    query = SearchQuery(titles=["Scientist"], locations=["Oxford"], distance_miles=25)
+    found, errors = fetcher.fetch_all([board], query.model_copy(update={"include_remote": True}))
+    assert not errors
+    assert board.searches == [(["Oxford"], 25), ([], None)]  # local, then country-wide
+    assert {job.id for job in found} == {"reed:1", "reed:2"}  # not reed:3, which is onsite
+
+
+def test_without_the_option_only_the_radius_search_runs() -> None:
+    board = _PlaceBoard()
+    query = SearchQuery(titles=["Scientist"], locations=["Oxford"], distance_miles=25)
+    found, _ = fetcher.fetch_all([board], query)
+    assert board.searches == [(["Oxford"], 25)]
+    assert {job.id for job in found} == {"reed:1"}
+
+
+def test_a_country_wide_search_needs_no_remote_pass() -> None:
+    """No city means no radius to hide a remote posting: the one search already finds them."""
+    board = _PlaceBoard()
+    query = SearchQuery(titles=["Scientist"], country="United Kingdom", include_remote=True)
+    fetcher.fetch_all([board], query)
+    assert board.searches == [([], 25)]
+
+
+def test_a_remote_job_outside_the_radius_is_kept_when_the_option_is_on() -> None:
+    """The radius and the user's accepted arrangements must not set a remote job aside."""
+    job = JobPosting(
+        id="x:1",
+        title="Scientist",
+        company="Far Co",
+        location="Edinburgh",
+        work_arrangement="remote",
+        area_check="outside",
+        distance_miles=300,
+        source="reed",
+    )
+    base = SearchQuery(titles=["Scientist"], locations=["Oxford"], distance_miles=25)
+    profile = profile_from_query(base).model_copy(update={"work_arrangements": ["onsite"]})
+    assert scorer.hard_exclusions(profile, job)  # without the option: not accepted
+    allowed = profile.model_copy(update={"include_remote": True})
+    assert scorer.hard_exclusions(allowed, job) == []
+    assert scorer.score_location(allowed, job) == 1.0
+
+
+def test_include_remote_never_lets_an_onsite_job_through_the_radius() -> None:
+    """The option is about remote postings only: an onsite job elsewhere is still excluded."""
+    job = JobPosting(
+        id="x:2",
+        title="Scientist",
+        company="Far Co",
+        location="Edinburgh",
+        area_check="outside",
+        distance_miles=300,
+        source="reed",
+    )
+    base = SearchQuery(
+        titles=["Scientist"], locations=["Oxford"], distance_miles=25, include_remote=True
+    )
+    assert scorer.hard_exclusions(profile_from_query(base), job)
+
+
+# ------------------------------------------------------------------ remote countries
+
+
+class _CountryBoard:
+    """A place-filtered board that records the country each search asked for."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.countries: list[str | None] = []
+
+    def fetch(self, query: SearchQuery) -> list[JobPosting]:
+        self.countries.append(query.country)
+        return [
+            JobPosting(
+                id=f"{self.name}:{query.country}",
+                title="Scientist",
+                company="Far Co",
+                location=f"Remote - {query.country}",
+                work_arrangement="remote",
+                source=self.name,
+            )
+        ]
+
+
+def test_remote_search_is_one_search_and_only_where_the_site_filters_remote() -> None:
+    """Several remote countries in one remote search, never country by country (user's
+    decision 2026-12-02). Only a source that asks the site for remote postings runs it: a board
+    without that filter would read every posting in the country (slow searches)."""
+    query = SearchQuery(
+        titles=["Scientist"],
+        country="United Kingdom",
+        locations=["Oxford"],
+        include_remote=True,
+        remote_countries=["United Kingdom", "Spain", "Germany"],
+    )
+    reed, linkedin = _CountryBoard("reed"), _CountryBoard("linkedin_search")
+    _, errors = fetcher.fetch_all([reed, linkedin], query)
+    assert not errors
+    assert reed.countries == ["United Kingdom"]  # its radius search only
+    assert linkedin.countries == ["United Kingdom", None]  # radius, then one remote search
+
+
+def test_when_a_remote_search_is_needed() -> None:
+    query = SearchQuery(country="United Kingdom", locations=["Oxford"], include_remote=True)
+    remote = query.remote_pass()
+    assert remote is not None and remote.country == "United Kingdom" and not remote.locations
+    country_wide = query.model_copy(update={"locations": []})
+    assert country_wide.remote_pass() is None  # the first search covered the country
+    other = country_wide.model_copy(update={"remote_countries": ["United Kingdom", "Ireland"]})
+    assert other.remote_pass() is not None
+    assert query.model_copy(update={"include_remote": False}).remote_pass() is None
+
+
+@pytest.mark.parametrize(
+    ("location", "kept"),
+    [
+        ("Remote - United Kingdom", True),
+        ("Remote, Madrid, Spain", True),
+        ("EMEA", True),  # a region that includes a chosen country
+        ("Remote - Anywhere", True),
+        ("Remote", True),  # names no country: the advert does not say, so kept
+        (None, True),
+        ("Remote (US)", False),
+        ("Remote - Texas", False),
+        ("Remote, New Mexico", False),  # not Mexico, and not chosen either way
+        ("Remote - Portugal", False),
+        ("Sydney, New South Wales", False),  # not Wales
+        ("LATAM", False),
+    ],
+)
+def test_a_remote_posting_from_a_country_not_chosen_is_set_aside(
+    location: str | None, kept: bool
+) -> None:
+    job = JobPosting(
+        id="x:9",
+        title="Scientist",
+        company="Far Co",
+        location=location,
+        work_arrangement="remote",
+        source="company",
+    )
+    query = SearchQuery(titles=["Scientist"], remote_countries=["United Kingdom", "Spain"])
+    reasons = scorer.hard_exclusions(profile_from_query(query), job)
+    assert (not any("remote countries" in r for r in reasons)) is kept
+    anywhere = profile_from_query(query.model_copy(update={"remote_countries": []}))
+    assert not any("remote countries" in r for r in scorer.hard_exclusions(anywhere, job))
+
+
+def test_remote_countries_never_touch_an_onsite_posting() -> None:
+    job = JobPosting(
+        id="x:10", title="Scientist", company="Acme", location="Austin, Texas", source="company"
+    )
+    query = SearchQuery(titles=["Scientist"], remote_countries=["United Kingdom"])
+    reasons = scorer.hard_exclusions(profile_from_query(query), job)
+    assert not any("remote countries" in r for r in reasons)
