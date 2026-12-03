@@ -201,10 +201,25 @@ def test_linkedin_waits_when_asked_to_slow_down_then_resumes(
         refused = next(answers, None)
         return refused or httpx.Response(200, text=_card(1, "Chemist"))
 
-    source = LinkedInSource(HttpFetcher(settings, _client(handler)), settings)
+    patient = settings.model_copy(update={"linkedin_max_cooldowns": 4})  # only when set
+    source = LinkedInSource(HttpFetcher(patient, _client(handler)), patient)
     jobs = source.fetch(SearchQuery(titles=["Chemist"]))
     assert [j.id for j in jobs] == ["linkedin:1"] and "search" not in source.errors
     assert waits == [7.0, settings.linkedin_cooldown_s]  # Retry-After honoured, then default
+
+
+def test_linkedin_stops_at_its_first_refusal_by_default(settings: Settings) -> None:
+    """User's decision 2026-12-03: every request retried while refused prolonged the block."""
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return httpx.Response(429)
+
+    source = LinkedInSource(HttpFetcher(settings, _client(handler)), settings)
+    with pytest.raises(SourceError):
+        source.fetch(SearchQuery(titles=["Chemist", "Biologist"]))
+    assert len(asked) == 1
 
 
 def test_linkedin_first_refusal_fails_the_source(settings: Settings) -> None:
@@ -935,6 +950,9 @@ def test_a_refused_linkedin_rests_between_searches_and_rests_longer_in_a_row(
     assert gaps == [2 * 3600, 6 * 3600, 24 * 3600, 24 * 3600]  # longer each refusal in a row
     rest.answered(settings, "x")
     assert rest.rest(settings, "x", "429", now) - now == 2 * 3600  # an answer resets it
+    # LinkedIn and Workday remember a computer longer (user's report 2026-12-03)
+    assert rest.rest_steps("linkedin") == rest.rest_steps("workday:wd5") == (6 * 3600, 24 * 3600)
+    assert rest.rest_steps("linkedin:chrome") == rest.rest_steps("linkedin")
 
 
 def test_a_linkedin_search_it_answers_clears_the_rest_record(settings: Settings) -> None:
@@ -948,7 +966,7 @@ def test_a_linkedin_search_it_answers_clears_the_rest_record(settings: Settings)
         settings,
     )
     assert source.fetch(SearchQuery(titles=["Chemist"]))
-    assert rest.rest(settings, "linkedin", "429") - time.time() <= 2 * 3600 + 5
+    assert rest.rest(settings, "linkedin", "429") - time.time() <= 6 * 3600 + 5
 
 
 def test_source_problems_are_reported_in_plain_words() -> None:
@@ -970,13 +988,17 @@ def test_source_problems_are_reported_in_plain_words() -> None:
         "reed": raw_429,
         "company:GSK": raw_429,
         "company:Bayer": "GET https://jobs.bayer.com failed: '404 Not Found'",
+        "company:Abbott": "blocked: Workday's wd5 careers sites are resting until Thu 16:36 "
+        "after it refused (too many requests)",
         "enrich linkedin:1": "www.linkedin.com asked to verify a human or sign in",
     }
     names = ["reed", "company", "linkedin_search"]
     report = {r.name: r for r in _source_report([_Src(n) for n in names], {}, errors, {})}  # type: ignore[misc]
     assert report["reed"].status == "skipped" and site_unavailable(report["reed"].detail)
     company = report["company"].detail or ""
-    assert company.startswith("blocked by GSK") and "1 other error(s)" in company
+    assert company.startswith("blocked by GSK:") and "1 other error(s)" in company
+    # a board on hold was never asked: it is not named as refusing (user's report 2026-12-03)
+    assert "on hold, not asked: Abbott (Workday's wd5" in company and "Abbott:" not in company
     assert "1 posting(s) not opened" in (report["linkedin_search"].detail or "")
 
 

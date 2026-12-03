@@ -25,6 +25,10 @@ from src.core.config import Settings
 
 FILE = "site_rest.json"
 REST_STEPS_S = (2 * 3600.0, 6 * 3600.0, 24 * 3600.0)
+# LinkedIn and Workday remember a computer longer than 2 h (user's report 2026-12-03: a search
+# 1 h 45 min after LinkedIn's refusal, and Workday's, was refused again at once).
+LONG_REST_STEPS_S = (6 * 3600.0, 24 * 3600.0)
+LONG_REST_SITES = frozenset({"linkedin", "workday"})
 FORGET_AFTER_S = 48 * 3600.0  # refusals this far apart are not "in a row"
 _lock = threading.Lock()
 
@@ -87,10 +91,17 @@ def rest(settings: Settings, site: str, reason: str, now: float | None = None) -
         if float(entry.get("until") or 0) > now:
             return float(entry["until"])  # already resting: one refusal, one step
         strikes = int(entry.get("strikes") or 0)
-        until = now + REST_STEPS_S[min(strikes, len(REST_STEPS_S) - 1)]
+        steps = rest_steps(site)
+        until = now + steps[min(strikes, len(steps) - 1)]
         data[site] = {"until": until, "strikes": strikes + 1, "at": now, "reason": reason[:120]}
         _save(settings, data)
     return until
+
+
+def rest_steps(site: str) -> tuple[float, ...]:
+    """How long `site` rests after each refusal in a row ("linkedin:chrome" as LinkedIn,
+    "workday:wd5" as Workday)."""
+    return LONG_REST_STEPS_S if site.split(":")[0] in LONG_REST_SITES else REST_STEPS_S
 
 
 def answered(settings: Settings, site: str) -> None:

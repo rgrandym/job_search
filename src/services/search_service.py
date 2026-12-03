@@ -1613,11 +1613,21 @@ def _partial_detail(name: str, errors: dict[str, str]) -> str | None:
     blocked = [(where, why) for where, why in parts if is_blocked(why)]
     notes: list[str] = []
     if blocked and name == "company":
-        sites = ", ".join(sorted({where for where, _ in blocked}))
-        notes.append(
-            f"{BLOCKED_PREFIX} by {sites}: their careers sites limit automated visits (too many "
-            "requests), so their postings were skipped this time; try again in a few hours"
-        )
+        # A board skipped because its servers rest was never asked (user's report 2026-12-03:
+        # "blocked by Abbott, Agilent ..." read as if each had refused).
+        held = [(where, why) for where, why in blocked if " resting until " in why]
+        refused = sorted({where for where, why in blocked if (where, why) not in held})
+        if refused:
+            notes.append(
+                f"{BLOCKED_PREFIX} by {', '.join(refused)}: their careers sites limit automated "
+                "visits (too many requests), so their postings were skipped this time; the "
+                "app leaves those sites alone for a while"
+            )
+        if held:
+            notes.append(
+                f"on hold, not asked: {', '.join(sorted({w for w, _ in held}))} "
+                f"({_unprefixed(held[0][1])})"
+            )
     elif blocked:
         notes.append(f"{BLOCKED_PREFIX} part-way: {_unprefixed(blocked[0][1])}")
     if any(is_blocked(why) for why in unread):

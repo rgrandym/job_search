@@ -396,8 +396,8 @@ Personal job-search tool: public job pages may be read, within reason.
   postings open in one lane per site (`enrich_workers`, 4): parallel across sites only, each
   host keeps its delay (Workday: one delay per data centre, `base.pace_key`; a 429 rests that data
   centre between searches; with a date window each board is listed once, newest first, not per
-  term; user's report 2026-12-03). At most `search_max_terms` (10) terms per search, the role families
-  with the most past matches first. Open postings one by one only for titles that fit the search (and, on a Workday board
+  term; user's report 2026-12-03). Every planned term is searched (user's decision 2026-12-03), the role
+  families with the most past matches first. Open postings one by one only for titles that fit the search (and, on a Workday board
   without a country filter, listed in the searched country: `companies.elsewhere`),
   capped by `company_max_details`.
 - A shortlisted posting still too thin to check its requirements may have its own page read
@@ -425,8 +425,8 @@ Personal job-search tool: public job pages may be read, within reason.
   (`linkedin_max_pages`, `linkedin_max_details`, `linkedin_max_search_requests`,
   `linkedin_remote_search_requests` for the one remote search, in the search country only; all within
   `linkedin_max_requests`, postings opened by HTTP or Chrome included; a card is remote only when it says
-  so, user's decision 2026-12-03) and waits when asked to slow down (429/999, honouring Retry-After; `linkedin_cooldown_s`, at most `linkedin_max_cooldowns` per search) and only then gives up, then rests between
-  searches (`sources/rest.py`, `data/site_rest.json`: 2 h, 6 h, 24 h for refusals in a row; a
+  so, user's decision 2026-12-03) and stops at the first refusal (429/999; `linkedin_max_cooldowns` 0, user's decision 2026-12-03), then rests between
+  searches (`sources/rest.py`, `data/site_rest.json`: LinkedIn and Workday 6 h, 24 h, other sites 2 h, 6 h, 24 h for refusals in a row; a
   search it answers resets it; user's report 2026-12-02); the
   others stay within their robots.txt.
 - **Headless Chrome (user's decision, 2026-10-07; silent, 2026-10-12):** a shortlisted posting
