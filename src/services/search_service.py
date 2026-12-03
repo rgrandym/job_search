@@ -832,7 +832,8 @@ async def _plan_query(
     if note := widen_note(ws, req):
         await _say(emit, "plan", note)
     if query.titles:
-        query = query.model_copy(update={"titles": board_terms(query.titles, limit=BOARD_TERMS)})
+        limit = min(BOARD_TERMS, ws.settings.search_max_terms)
+        query = query.model_copy(update={"titles": board_terms(query.titles, limit=limit)})
     profile = pinned_profile(ws, cv, req.profile_key) if cv is not None else None
     if profile is not None:
         family = ws.memory.record(req.profile_key or "")
@@ -856,8 +857,10 @@ async def _plan_query(
             planned = []
             await _say(emit, "plan", "No core role family can be searched in this profile "
                        "(see Profiles); using its target roles instead")  # fmt: skip
+        yields = {y.family: y.matches for y in history.family_yield(ws, _owner(ws, cv))}
+        planned = ranked_terms(planned, yields, ws.settings.search_max_terms)
         terms = [t for t, _ in planned] or board_terms(
-            summary.target_roles, summary.search_keywords, BOARD_TERMS
+            summary.target_roles, summary.search_keywords, ws.settings.search_max_terms
         )
         query = query.model_copy(update={"titles": terms})
         if query.titles:
@@ -882,6 +885,24 @@ def planned_family_terms(summary: ProfileSummary, widen: bool) -> list[tuple[str
         if family in extra_families and term.lower() not in seen
     ][:ADJACENT_TERMS]
     return [*normal, *extra]
+
+
+def ranked_terms(
+    planned: list[tuple[str, str]], matches: dict[str, int], limit: int
+) -> list[tuple[str, str]]:
+    """At most `limit` (term, family) searches (user's decision 2026-12-03: every term is one
+    more request on every source, and a blocked site helps no one). Families that have found
+    the most true matches before come first (`history.family_yield`), ties in the planned
+    order; they take turns, so each keeps its first title before any gets a second."""
+    order = list(dict.fromkeys(fam for _, fam in planned))
+    order.sort(key=lambda fam: -matches.get(fam, 0))  # stable: ties keep the planned order
+    queues = {fam: [p for p in planned if p[1] == fam] for fam in order}
+    out: list[tuple[str, str]] = []
+    while len(out) < limit and any(queues.values()):
+        for fam in order:
+            if queues[fam] and len(out) < limit:
+                out.append(queues[fam].pop(0))
+    return out
 
 
 def widen_note(ws: Workspace, req: SearchRequest) -> str | None:
@@ -1421,8 +1442,7 @@ def _source_task(name: str, query: SearchQuery) -> str:
         where = "; ".join(query.place_names()) or "any location"
         radius = f" ±{query.distance_miles} mi" if query.locations and query.distance_miles else ""
         if query.remote_pass() is not None and name in REMOTE_SEARCH_SOURCES:
-            countries = query.remote_countries or [query.country or "any country"]
-            radius += f", then one remote search ({', '.join(countries)})"
+            radius += f", then one remote search ({query.country or 'United Kingdom'})"
         return f"searching {titles} in {where}{radius}"
     if name == "gmail_alerts":
         if query.sources == ["gmail_alerts"]:
@@ -1665,6 +1685,9 @@ def _enrich(
     chrome = BrowserFetcher(settings)
     feeds = EmployerFeedReader(settings=settings)
     readers = [PostingPages(settings=settings), *([chrome] if chrome.available else [])]
+    on_linkedin: list[Any] = [PostingPages(settings=settings)]
+    if chrome.available:
+        on_linkedin.append(_LinkedInChrome(chrome, linkedin))
     thin = [j for j in shortlist if len(j.description) <= ENRICH_BELOW]
     lanes = _lanes(thin)
     deadline = time.monotonic() + settings.enrich_budget_s
@@ -1672,8 +1695,9 @@ def _enrich(
     def readers_for(job: JobPosting) -> list[Any]:
         """The employer's own feed first (the full job, no board page opened), then the
         posting's source, its page data and Chrome."""
-        src = linkedin if job.id.startswith("linkedin:") else by_name.get(job.source)
-        return [feeds, src, *readers]
+        if job.id.startswith("linkedin:"):
+            return [feeds, linkedin, *on_linkedin]
+        return [feeds, by_name.get(job.source), *readers]
 
     runs = [(contextvars.copy_context(), n, jobs) for n, jobs in lanes.items()]
     with ThreadPoolExecutor(max_workers=max(1, settings.enrich_workers)) as pool:
@@ -1691,6 +1715,23 @@ def _enrich(
         say(f"Full text read for {len(out)} of {len(thin)} snippet-only postings"
             + (f" ({how})" if how else ""))  # fmt: skip
     return out
+
+
+class _LinkedInChrome:
+    """Chrome for a LinkedIn posting, counted in the search's LinkedIn allowance
+    (`LinkedInSource.spend_request`): never while LinkedIn refuses or rests, or once the
+    allowance is used (user's report 2026-12-03: Chrome kept asking after LinkedIn's refusal
+    and met a human check)."""
+
+    name = "browser"
+
+    def __init__(self, chrome: BrowserFetcher, linkedin: LinkedInSource) -> None:
+        self.chrome, self.linkedin = chrome, linkedin
+
+    def enrich(self, job: JobPosting) -> JobPosting:
+        if not self.linkedin.spend_request():
+            return job
+        return self.chrome.enrich(job)
 
 
 def _lanes(thin: list[JobPosting]) -> dict[str, list[JobPosting]]:

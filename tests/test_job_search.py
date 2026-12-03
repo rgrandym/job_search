@@ -1004,7 +1004,8 @@ def test_remote_search_is_one_search_and_only_where_the_site_filters_remote() ->
     _, errors = fetcher.fetch_all([reed, linkedin], query)
     assert not errors
     assert reed.countries == ["United Kingdom"]  # its radius search only
-    assert linkedin.countries == ["United Kingdom", None]  # radius, then one remote search
+    # radius, then one remote search in the search country (user's decision 2026-12-03)
+    assert linkedin.countries == ["United Kingdom", "United Kingdom"]
 
 
 def test_when_a_remote_search_is_needed() -> None:
@@ -1013,8 +1014,14 @@ def test_when_a_remote_search_is_needed() -> None:
     assert remote is not None and remote.country == "United Kingdom" and not remote.locations
     country_wide = query.model_copy(update={"locations": []})
     assert country_wide.remote_pass() is None  # the first search covered the country
+    # Other remote countries never add a search (user's decision 2026-12-03): their remote
+    # postings come from sources that list them anyway, and the pre-filter accepts them.
     other = country_wide.model_copy(update={"remote_countries": ["United Kingdom", "Ireland"]})
-    assert other.remote_pass() is not None
+    assert other.remote_pass() is None
+    assert (
+        query.model_copy(update={"remote_countries": ["Ireland", "Spain"]}).remote_pass().country
+        == "United Kingdom"
+    )  # type: ignore[union-attr]
     assert query.model_copy(update={"include_remote": False}).remote_pass() is None
 
 
@@ -1066,3 +1073,25 @@ def test_a_uk_town_named_like_a_us_state_is_not_read_as_the_us() -> None:
     from src.jobs.countries import countries_named
 
     assert countries_named("Remote / Washington, Tyne and Wear") is None
+
+
+def test_search_terms_are_capped_with_the_families_that_found_matches_first() -> None:
+    """User's decision 2026-12-03: every term is one more request on every source. At most
+    `search_max_terms`; families with more past matches first; each keeps its first title."""
+    planned = [
+        ("Principal Scientist", "core"), ("Senior Scientist", "core"), ("Group Leader", "core"),
+        ("Field Scientist", "adjacent"), ("Application Scientist", "adjacent"),
+        ("Head of R&D", "progression"),
+    ]  # fmt: skip
+    ranked = search_service.ranked_terms(planned, {"adjacent": 4, "core": 1}, 4)
+    assert ranked == [
+        ("Field Scientist", "adjacent"),
+        ("Principal Scientist", "core"),
+        ("Head of R&D", "progression"),
+        ("Application Scientist", "adjacent"),
+    ]
+    assert search_service.ranked_terms(planned, {}, 10) == [
+        ("Principal Scientist", "core"), ("Field Scientist", "adjacent"),
+        ("Head of R&D", "progression"), ("Senior Scientist", "core"),
+        ("Application Scientist", "adjacent"), ("Group Leader", "core"),
+    ]  # fmt: skip

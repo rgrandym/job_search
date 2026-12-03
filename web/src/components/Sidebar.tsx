@@ -508,7 +508,7 @@ export function Sidebar({ state, onShowSummary }: { state: AppState | undefined;
           disabled={!q.locations.length && !remoteCountries.some((c) => c !== q.country)}
           onChange={(v) => s.setQuery({ include_remote: v })}
           label="Include remote jobs"
-          title="Also run one remote search (on LinkedIn, whose own remote filter does it) covering every country under Remote jobs from (else the search country), and never set a remote posting aside for being outside the radius. Needs a city, or a remote country other than the search country."
+          title="Also run one remote search in the search country (on LinkedIn, whose own remote filter does it; only postings that say remote are kept), and never set a remote posting aside for being outside the radius. Remote postings from the other countries under Remote jobs from come through company feeds and alert emails. The extra search needs a city."
         />
         <RemoteCountries
           value={remoteCountries}

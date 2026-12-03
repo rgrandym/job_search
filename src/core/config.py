@@ -95,6 +95,10 @@ class Settings(BaseSettings):
     # whose title shares a role word with the target roles is screened, plus `screen_extra`
     # others; `screen_max_jobs` only guards against a runaway search.
     screen_extra: int = Field(10, ge=0, le=100, description="Best other postings also screened")
+    # Each search term is one more request on every job board and careers site.
+    search_max_terms: int = Field(
+        10, ge=1, le=24, description="Search terms per search (role families' best titles first)"
+    )
     screen_max_jobs: int = Field(250, ge=1, le=1000, description="Safety ceiling per search")
     screen_untargeted: int = Field(40, ge=1, le=1000, description="Screened with no target roles")
     screen_batch_size: int = Field(3, ge=1, le=20)
@@ -126,7 +130,7 @@ class Settings(BaseSettings):
         4, ge=1, le=8, description="Sites whose postings are opened at once (LinkedIn is one)"
     )
     company_max_details: int = Field(
-        30, ge=1, description="Per company, postings opened one by one (Workday, iCIMS, ...)"
+        12, ge=1, description="Per company, postings opened one by one (Workday, iCIMS, ...)"
     )
     learn_employers: int = Field(
         8,
@@ -149,10 +153,15 @@ class Settings(BaseSettings):
     linkedin_max_search_requests: int = Field(
         12, ge=1, description="Search result pages per search, over all terms and places"
     )
-    # The remote searches (one per remote country) share one small allowance on top of it:
-    # one page per term, the most important terms first, taking turns across the countries.
+    # The remote search (search country only) gets a small allowance on top of it: one page
+    # per term, the most important terms first.
     linkedin_remote_search_requests: int = Field(
-        8, ge=0, description="Search result pages for remote jobs per search, over all countries"
+        4, ge=0, description="Search result pages for remote jobs per search"
+    )
+    # Never being blocked comes before breadth (user's decision 2026-12-03): search pages and
+    # postings opened (by HTTP or Chrome) share one allowance, the best-ranked postings first.
+    linkedin_max_requests: int = Field(
+        50, ge=1, description="Requests to LinkedIn per search: search pages and postings opened"
     )
     # When LinkedIn asks to slow down (429/999), wait and resume instead of giving up.
     linkedin_cooldown_s: float = Field(30.0, ge=0, description="Wait after a 429 (or Retry-After)")

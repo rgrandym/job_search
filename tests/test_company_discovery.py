@@ -14,7 +14,13 @@ import pytest
 from src.core.config import Settings
 from src.jobs import fetcher
 from src.jobs.models import JobPosting, SearchQuery
-from src.jobs.sources.base import HttpFetcher, country_names, located_in
+from src.jobs.sources.base import (
+    HttpFetcher,
+    SourceError,
+    country_names,
+    located_in,
+    pace_key,
+)
 from src.jobs.sources.companies import (
     CompanyBoard,
     CompanyCareersSource,
@@ -932,3 +938,77 @@ def test_workday_without_a_country_filter_never_opens_postings_based_elsewhere(
 
     assert opened(False) == {"uk_R1", "many_R3", "es_R4"}
     assert opened(True) == {"uk_R1", "us_R2", "many_R3", "es_R4", "us_R5"}
+
+
+def test_workday_lists_the_newest_postings_once_for_a_date_window(settings: Settings) -> None:
+    """User's decision 2026-12-03: with a date window a board is listed once, newest first, not
+    searched term by term; a page with nothing recent ends the listing."""
+    bodies: list[dict[str, Any]] = []
+
+    def jobs(request: httpx.Request) -> dict[str, Any]:
+        body = json.loads(request.content)
+        bodies.append(body)
+        age = "Posted Today" if body["offset"] == 0 else "Posted 30+ Days Ago"
+        first = body["offset"]
+        page = [
+            {
+                "title": f"Scientist {first + i}",
+                "externalPath": f"/job/R{first + i}",
+                "postedOn": age,
+            }
+            for i in range(20)
+        ]
+        return {"total": 500, "jobPostings": page}
+
+    detail = {"jobPostingInfo": {"id": "1", "title": "Scientist", "startDate": "2026-09-29"}}
+    routes: dict[str, Any] = {"/robots.txt": "", f"{WD_API}/jobs": jobs}
+    routes |= {f"{WD_API}/job/R{i}": detail for i in range(20)}
+    http, _ = _http(settings, routes)
+    board = CompanyBoard(name="Acme", ats="workday", url=f"https://{WD}/Careers")
+    query = SearchQuery(titles=["Scientist", "Chemist", "Biologist"], posted_within_days=3)
+    found = CompanyCareersSource([], http, settings).fetch_board(board, query)
+    assert [b["searchText"] for b in bodies] == ["", ""]  # page 1 recent, page 2 stale: stop
+    assert len(found) == settings.company_max_details
+
+
+def test_workday_refusal_keeps_what_was_read_and_rests_its_data_centre(settings: Settings) -> None:
+    """User's report 2026-12-03: GSK, Pfizer, Thermo Fisher and IQVIA refused together. A "too
+    many requests" keeps the postings already read, asks that board nothing more, and rests
+    every board on the same Workday servers until later."""
+    listing = {
+        "total": 3,
+        "jobPostings": [
+            {"title": "Scientist", "externalPath": f"/job/R{i}", "postedOn": "Posted Today"}
+            for i in range(3)
+        ],
+    }
+    detail = {"jobPostingInfo": {"id": "1", "title": "Scientist", "startDate": "2026-09-29"}}
+    routes: dict[str, Any] = {"/robots.txt": "", f"{WD_API}/jobs": listing}
+    routes[f"{WD_API}/job/R0"] = detail
+    http, seen = _http(settings, routes)
+    original = http.client.get
+
+    def refuse_r1(url: str, **kwargs: Any) -> httpx.Response:
+        if str(url).endswith("/job/R1"):
+            raise httpx.HTTPStatusError(
+                "429", request=httpx.Request("GET", url), response=httpx.Response(429)
+            )
+        return original(url, **kwargs)
+
+    http.client.get = refuse_r1  # type: ignore[method-assign]
+    source = CompanyCareersSource([], http, settings)
+    board = CompanyBoard(name="Acme", ats="workday", url=f"https://{WD}/Careers")
+    query = SearchQuery(titles=["Scientist"], posted_within_days=3)
+    assert len(source.fetch_board(board, query)) == 1  # R0 kept; R2 never asked
+    assert "429" in source.errors["Acme"]
+    asked = len(seen)
+    other = CompanyBoard(name="Other", ats="workday", url="https://other.wd3.myworkdayjobs.com/X")
+    with pytest.raises(SourceError, match="blocked"):
+        source.fetch_board(other, query)
+    assert len(seen) == asked  # same data centre: nothing asked while it rests
+
+
+def test_workday_sites_are_paced_per_data_centre() -> None:
+    assert pace_key("gsk.wd5.myworkdayjobs.com") == "wd5.myworkdayjobs.com"
+    assert pace_key("pfizer.wd1.myworkdayjobs.com") == "wd1.myworkdayjobs.com"
+    assert pace_key("boards-api.greenhouse.io") == "boards-api.greenhouse.io"

@@ -190,6 +190,18 @@ def _request_error(method: str, url: str, exc: httpx.HTTPError) -> SourceError:
     return SourceError(f"{method} {url} failed: {exc}")
 
 
+_WORKDAY_HOST = re.compile(r"^[\w-]+\.(wd\d+\.myworkdayjobs\.com)$", re.IGNORECASE)
+
+
+def pace_key(host: str) -> str:
+    """The servers a host's requests are paced on: one key per Workday data centre
+    ("gsk.wd5.myworkdayjobs.com" -> "wd5.myworkdayjobs.com"), since Workday limits a computer
+    across its employers' sites (user's report 2026-12-03: GSK, Pfizer, Thermo Fisher, IQVIA
+    and BMS refused together); any other host is paced on its own."""
+    m = _WORKDAY_HOST.match(host)
+    return m.group(1).lower() if m else host
+
+
 class HttpFetcher:
     """httpx wrapper with per-host delay and robots.txt checks. Inject `client` in tests."""
 
@@ -252,7 +264,9 @@ class HttpFetcher:
 
     def _wait_turn(self, host: str) -> None:
         """Sleep until `host` may be hit again. Slots are reserved under the lock, so threads
-        sharing a host (e.g. every Greenhouse board) still keep the delay between requests."""
+        sharing a host (e.g. every Greenhouse board) still keep the delay between requests;
+        hosts on one platform's servers share it too (`pace_key`)."""
+        host = pace_key(host)
         with self._lock:
             now = time.monotonic()
             slot = max(now, self._last_hit.get(host, 0.0) + self.delay_s)

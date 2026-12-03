@@ -56,25 +56,30 @@ one row per `CompanyBoard.key`); boards switched off go in `SearchQuery.exclude_
   engineer") or any keyword.
 
 **Include remote jobs** (`include_remote`, the sidebar toggle under Radius; user's decisions
-2026-11-26, 2026-12-02). A radius search never returns a remote posting based elsewhere, so a
-source that can ask the site itself for remote postings (`fetcher.REMOTE_SEARCH_SOURCES`:
-LinkedIn, through its workplace filter) runs **one** more search for remote postings, with no
-city and no radius, covering every country under **Remote jobs from** at once, never country
-by country (`SearchQuery.remote_pass()`, run by `fetcher._remote_pass`). LinkedIn's
-`fetch_remote` asks for one place (`public_boards.remote_place`: the country when one is
-chosen, "Europe" when all are European, else "Worldwide"), one page per term, the first terms
-first, within `linkedin_remote_search_requests` (8 pages), keeping the main search's waits and
-refusals; the remote-country check in the pre-filter keeps the chosen countries. Only `remote`
-postings are kept from it. Sources without a remote filter (Reed and Adzuna's APIs have none;
+2026-11-26, 2026-12-02, 2026-12-03). A radius search never returns a remote posting based
+elsewhere, so a source that can ask the site itself for remote postings
+(`fetcher.REMOTE_SEARCH_SOURCES`: LinkedIn, through its workplace filter) runs **one** more
+search for remote postings, with no city and no radius, in the **search country only**
+(`SearchQuery.remote_pass()`, run by `fetcher._remote_pass`): one page per term, the first
+terms first, within `linkedin_remote_search_requests` (4 pages) and the search's
+`linkedin_max_requests`, keeping the main search's waits and refusals. Never a region or
+"Worldwide" (user's report 2026-12-03: a worldwide remote search returned onsite jobs in
+Singapore and Boston, filled the shortlist with them and got LinkedIn to block the search).
+**A posting is remote only when its own card says so** (title or location: "Remote", "work
+from home"; `infer_arrangement`): LinkedIn's remote filter lets onsite jobs through, so its
+`f_WT=2` is never taken as the arrangement, and only cards that say remote are kept from the
+remote search. Remote postings from the other **Remote jobs from** countries are not searched
+for: they come from sources that list them anyway (company feeds state each posting's own
+arrangement, alert emails), and the pre-filter accepts them. Sources without a remote filter (Reed and Adzuna's APIs have none;
 CV-Library, Totaljobs and NHS Jobs as read here) get no second search: it would read every
 posting in the country for each term to keep the few its cards call remote (user's report
 2026-12-02: searches ran far longer). Their remote postings still come through the radius
-search, and company feeds state each posting's own arrangement. With no city set and no
-remote country beyond the search country, the first search already covered it and none runs.
+search, and company feeds state each posting's own arrangement. With no city set, the first
+search already covered the country and none runs.
 A remote posting is then never excluded for its arrangement or its distance
 (`scorer._wrong_arrangement`, and `places.check_area` already skips remote), while an onsite
-job outside the radius is still excluded. The option is off by default and needs at least one
-city, or a remote country other than the search country.
+job outside the radius is still excluded. The option is off by default; its extra search needs
+at least one city.
 
 **Remote jobs from** (`remote_countries`, user's decision 2026-12-02): the countries a remote
 posting may be done from, several at once; empty = any country (the behaviour before). It
@@ -98,8 +103,8 @@ posted no later than the alert that lists it).
 | **CV-Library** | Official API (partner key). Verify the field mapping in `CVLibrarySource._to_posting`. | `JOBSEARCH_CV_LIBRARY_API_KEY` |
 | **Adzuna** | Official UK API; descriptions are snippets. Its distance parameter uses kilometres, converted from the UI's miles. | `JOBSEARCH_ADZUNA_APP_ID`, `JOBSEARCH_ADZUNA_APP_KEY` |
 | **Biotechnology Jobs** | Official public JSON Feed (`/jobs.json`): the latest 50 active UK biotech jobs, each with schema.org JobPosting data. CC BY 4.0: every job shows a link back to biotechnologyjobs.co.uk. Polled at most hourly (cached in `data/feed_cache/`). Filtered locally by the user's titles/keywords; UK only | none |
-| **Company sites** | Public ATS feeds (Greenhouse, Lever incl. EU, Ashby, Workable, SmartRecruiters, Recruitee, Personio, Teamtailor RSS on its own or the company's domain, Pinpoint); careers-site JSON endpoints within robots.txt (Workday, used by most big pharma; iCIMS; BambooHR); careers sites read through their own search (`career_sites.py`: SuccessFactors `/search/` pages, Phenom's embedded results, Oracle Recruiting's API, Jobvite lists, Radancy CWS's jobs API), filtered by country where the site allows and otherwise by each row's location (a row with no location is kept only when the site filtered); schema.org JSON-LD for other careers pages. Boards are read in parallel (`company_workers`). Workday/iCIMS/SmartRecruiters/BambooHR and the careers sites list first, filter by country server-side where the board allows, and open at most `company_max_details` postings per company whose title fits the search; a Workday board without a country filter never opens a posting its listing (`locationsText`) places only in other countries, or remote from none of the remote countries (`companies.elsewhere`; all are opened when the CV accepts relocation; user's report 2026-12-02). One entry per board (GSK and ViiV share one) | none: the app finds the boards (see below); add your own companies in the sidebar ("Your companies": name + website, careers page or ATS link; kept across updates) |
-| **LinkedIn** (`linkedin_search`) | Public logged-out job search (`jobs-guest` fragments): per term and place up to `linkedin_max_pages` (3) pages of 10 cards, one request per `linkedin_delay_s` (2.5 s), date window as `f_TPR`, radius as `distance`; with 1-2 accepted arrangements, one pass each (`f_WT`) so cards carry LinkedIn's own workplace type. Cards only; `enrich` opens at most `linkedin_max_details` (60) shortlisted postings. At most `linkedin_max_search_requests` (12) search pages per search. It waits when asked to slow down (429/999, honouring Retry-After; `linkedin_cooldown_s`, at most `linkedin_max_cooldowns` per search) and only then gives up, keeping what was found. A refusal that stands rests LinkedIn between searches (`sources/rest.py`: 2 h, then 6 h, then 24 h for refusals in a row; a search it answers resets it): while it rests the next searches skip it as a site that is down, with the time it rejoins, and open none of its postings (user's report 2026-12-02: asking again while refused only prolonged it). Same ids as LinkedIn alerts (`linkedin:<id>`), so they merge. | none |
+| **Company sites** | Public ATS feeds (Greenhouse, Lever incl. EU, Ashby, Workable, SmartRecruiters, Recruitee, Personio, Teamtailor RSS on its own or the company's domain, Pinpoint); careers-site JSON endpoints within robots.txt (Workday, used by most big pharma; iCIMS; BambooHR); careers sites read through their own search (`career_sites.py`: SuccessFactors `/search/` pages, Phenom's embedded results, Oracle Recruiting's API, Jobvite lists, Radancy CWS's jobs API), filtered by country where the site allows and otherwise by each row's location (a row with no location is kept only when the site filtered); schema.org JSON-LD for other careers pages. Boards are read in parallel (`company_workers`). Workday/iCIMS/SmartRecruiters/BambooHR and the careers sites list first, filter by country server-side where the board allows, and open at most `company_max_details` (12) postings per company whose title fits the search. Workday (user's report 2026-12-03: GSK, Pfizer, Thermo Fisher, IQVIA and BMS refused together) is paced per data centre, not per employer (`base.pace_key`); with a date window each board lists its newest postings once (empty search, at most `WORKDAY_RECENT_MAX` (100), a page with nothing recent ends it) instead of one search per term, else its first `WORKDAY_TERMS` (4) terms; a "too many requests" keeps what was read, asks that board nothing more and rests its whole data centre between searches (`sources/rest.py`, key `workday:wdN`), whose boards are then skipped as blocked; a Workday board without a country filter never opens a posting its listing (`locationsText`) places only in other countries, or remote from none of the remote countries (`companies.elsewhere`; all are opened when the CV accepts relocation; user's report 2026-12-02). One entry per board (GSK and ViiV share one) | none: the app finds the boards (see below); add your own companies in the sidebar ("Your companies": name + website, careers page or ATS link; kept across updates) |
+| **LinkedIn** (`linkedin_search`) | Public logged-out job search (`jobs-guest` fragments): per term and place up to `linkedin_max_pages` (3) pages of 10 cards, one request per `linkedin_delay_s` (2.5 s), date window as `f_TPR`, radius as `distance`; with 1-2 accepted arrangements, one pass each (`f_WT`) so cards carry LinkedIn's own workplace type. Cards only; `enrich` opens at most `linkedin_max_details` (60) shortlisted postings. At most `linkedin_max_search_requests` (12) search pages per search, plus the remote search's `linkedin_remote_search_requests` (4), all within `linkedin_max_requests` (50) requests per search, postings opened included. It waits when asked to slow down (429/999, honouring Retry-After; `linkedin_cooldown_s`, at most `linkedin_max_cooldowns` per search) and only then gives up, keeping what was found. A refusal that stands rests LinkedIn between searches (`sources/rest.py`: 2 h, then 6 h, then 24 h for refusals in a row; a search it answers resets it): while it rests the next searches skip it as a site that is down, with the time it rejoins, and open none of its postings (user's report 2026-12-02: asking again while refused only prolonged it). Same ids as LinkedIn alerts (`linkedin:<id>`), so they merge. | none |
 | **Totaljobs** | Public search page's embedded result list, page 1 per term and place (robots.txt disallows paging a radius search). Snippets (~300 chars); posting pages refused connections when checked, so `enrich` gives up after one failure. Radius is sent as one its form offers (0, 5, 10, 20, 30 miles; wider asks for 30): any other value hangs until the timeout. Should a radius search still time out or drop, it is sent again without one (the site's default, 10 miles), the rest of that search follows and the narrower area is reported. Any other page that times out, drops the connection or answers 5xx is tried once more; a search that still fails is skipped (reported, the others kept), and two failing in a row end Totaljobs for that search. | none |
 | **jobs.ac.uk** | Public search (UK-wide: its location filter needs a Google place id), 2 pages of 25 per term; cards carry "Date Placed" and "Closes" (day + month; the year is inferred). `enrich` reads the posting's JSON-LD. The parser is pinned to the page's `j-search-result__*` classes, so a first search page that answers 200 with no cards and no "no jobs found" notice fails loudly (`_jobs_ac_uk_empty`) instead of returning nothing: a layout change is reported, never silent. The site was rebuilt from 2026-11 (every URL, `robots.txt` included, served a maintenance 500) — recheck the classes and its robots.txt when it returns. | none |
 | **NHS Jobs** | Public XML search API (`/api/v1/search_xml`): keyword, location, distance, up to 3 pages; carries `closeDate`. `enrich` reads the advert's overview and description sections. Hourly bank rates are not treated as salaries. | none |
@@ -111,7 +116,12 @@ posted no later than the alert that lists it).
 summary is built (or reused from memory, keyed by CV id and role family "any") *before*
 capture, and `search_tools.board_terms` turns its `target_roles` and `search_keywords` into up
 to `BOARD_TERMS` (16) short job-board searches (Reed, CV-Library, Adzuna); widening adds up
-to 8 adjacent-family searches after those terms. Composite roles are
+to 8 adjacent-family searches after those terms. Every search then runs at most
+`search_max_terms` (10) terms (user's decision 2026-12-03: each term is one more request on
+every source, and access comes before breadth): `search_service.ranked_terms` puts the role
+families that found the most true matches before first (`history.family_yield`, ties in the
+planned order) and lets them take turns, so each keeps its first title before any gets a
+second. Typed titles are capped the same way. Composite roles are
 split ("Principal Scientist, Cell Therapy / iPSC" -> "Principal Scientist Cell Therapy",
 "Principal Scientist iPSC"); the first variant of every role comes first, then the keywords,
 then further variants, so a limit never drops a role family. User-typed titles go through the
@@ -367,7 +377,12 @@ is reported in the progress log ("LinkedIn: opening full posting 7/40 …", then
 read and by which reader). Opening postings stops after `enrich_budget_s` (180 s); the rest
 stay "requirements not checked". Chrome closes as soon as the page is printed (LinkedIn pages
 keep running otherwise). LinkedIn's search is capped at `linkedin_max_search_requests` (12)
-result pages per search, so its patience is left for opening the shortlisted postings.
+result pages per search, so its patience is left for opening the shortlisted postings; search
+pages and postings opened share one allowance, `linkedin_max_requests` (50), the
+best-ranked shortlisted postings first. Chrome counts in it too: it opens a LinkedIn posting
+only through `LinkedInSource.spend_request` (`search_service._LinkedInChrome`), so never
+after LinkedIn refused, while it rests, or once the allowance is used, and Chrome never asks
+a site that is resting (`browser.page`, user's report 2026-12-03).
 
 **Automatic follow-up:** when a search (or Continue) ends with jobs in "To check", the UI
 shows the results and at once starts a recheck of those jobs (below), which may take up to

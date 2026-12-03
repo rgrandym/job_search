@@ -394,7 +394,10 @@ Personal job-search tool: public job pages may be read, within reason.
   `sources.base.HttpFetcher` (User-Agent, per-host delay, robots checks); careers-site endpoints
   always pass `check_robots=True`. Sources run `source_workers` (3) at a time and shortlisted
   postings open in one lane per site (`enrich_workers`, 4): parallel across sites only, each
-  host keeps its delay. Open postings one by one only for titles that fit the search (and, on a Workday board
+  host keeps its delay (Workday: one delay per data centre, `base.pace_key`; a 429 rests that data
+  centre between searches; with a date window each board is listed once, newest first, not per
+  term; user's report 2026-12-03). At most `search_max_terms` (10) terms per search, the role families
+  with the most past matches first. Open postings one by one only for titles that fit the search (and, on a Workday board
   without a country filter, listed in the searched country: `companies.elsewhere`),
   capped by `company_max_details`.
 - A shortlisted posting still too thin to check its requirements may have its own page read
@@ -420,7 +423,9 @@ Personal job-search tool: public job pages may be read, within reason.
   jobs.ac.uk, NHS Jobs. List result cards per search; open full postings only in `enrich` (the
   shortlist). LinkedIn ignores robots.txt but is slow (`linkedin_delay_s`), capped
   (`linkedin_max_pages`, `linkedin_max_details`, `linkedin_max_search_requests`,
-  `linkedin_remote_search_requests` for the remote-country searches) and waits when asked to slow down (429/999, honouring Retry-After; `linkedin_cooldown_s`, at most `linkedin_max_cooldowns` per search) and only then gives up, then rests between
+  `linkedin_remote_search_requests` for the one remote search, in the search country only; all within
+  `linkedin_max_requests`, postings opened by HTTP or Chrome included; a card is remote only when it says
+  so, user's decision 2026-12-03) and waits when asked to slow down (429/999, honouring Retry-After; `linkedin_cooldown_s`, at most `linkedin_max_cooldowns` per search) and only then gives up, then rests between
   searches (`sources/rest.py`, `data/site_rest.json`: 2 h, 6 h, 24 h for refusals in a row; a
   search it answers resets it; user's report 2026-12-02); the
   others stay within their robots.txt.

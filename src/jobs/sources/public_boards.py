@@ -14,7 +14,9 @@ the search pipeline calls for the shortlist alone. Every board is rate-limited p
 LinkedIn is read without robots.txt (it disallows every crawler) but slowly: one request per
 `linkedin_delay_s`, at most `linkedin_max_pages` pages per term and `linkedin_max_details`
 postings opened per search, and at most `linkedin_max_search_requests` search pages in all
-(plus `linkedin_remote_search_requests` for the one remote search, `fetch_remote`).
+(plus `linkedin_remote_search_requests` for the one remote search, `fetch_remote`). Search
+pages and postings opened, by HTTP or Chrome, share one allowance of `linkedin_max_requests`
+per search (user's decision 2026-12-03: never being blocked comes before breadth).
 When LinkedIn asks to slow down (HTTP 429/999) it waits (Retry-After, else
 `linkedin_cooldown_s`) and resumes, at most `linkedin_max_cooldowns` times; a refusal that
 stands rests LinkedIn between searches (`sources.rest`). The others are read
@@ -38,14 +40,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from src.core.config import Settings, get_settings
 from src.cv.models import WorkArrangement
-from src.jobs.countries import EUROPE
 from src.jobs.models import JobPosting, SearchQuery
 from src.jobs.sources.base import (
     BLOCKED_PREFIX,
     HttpFetcher,
     SiteUnavailable,
     SourceError,
-    country_code,
     extract_jsonld_jobs,
     html_to_text,
     infer_arrangement,
@@ -98,16 +98,6 @@ def _search_places(query: SearchQuery) -> list[str]:
     return query.place_names() or ["United Kingdom"]
 
 
-def remote_place(countries: list[str]) -> str:
-    """The one LinkedIn place covering every remote country: the country itself, "Europe" when
-    all are European, else "Worldwide". UNVERIFIED: the region names are LinkedIn's own
-    location suggestions, not checked against a live guest-search response."""
-    if len(countries) == 1:
-        return countries[0]
-    codes = {country_code(c) for c in countries}
-    return "Europe" if codes and codes <= EUROPE else "Worldwide"
-
-
 def _first(pattern: str, text: str) -> str:
     match = re.search(pattern, text, re.S)
     return html_to_text(match.group(1)) if match else ""
@@ -147,7 +137,9 @@ class LinkedInSource:
                 f"so it is {why}. It rejoins by itself; retry after that. LinkedIn alert emails "
                 "still come through Gmail"
             )
-        self._search_cap = self.settings.linkedin_max_search_requests
+        self._search_cap = min(
+            self.settings.linkedin_max_search_requests, self.settings.linkedin_max_requests
+        )
         jobs: dict[str, JobPosting] = {}
         per_search, cap = query.search_budget()
         pages = min(self.settings.linkedin_max_pages, -(-per_search // LINKEDIN_PAGE))
@@ -182,13 +174,17 @@ class LinkedInSource:
             answered(self.settings, LINKEDIN)
 
     def fetch_remote(self, query: SearchQuery) -> list[JobPosting]:
-        """Remote postings for every remote country in one search per term, through LinkedIn's
-        own remote filter (`SearchQuery.remote_pass`, user's decision 2026-12-02: never
-        country by country). Run after `fetch`, it keeps that search's waits and refusals and
-        adds only `linkedin_remote_search_requests` pages: one per term, the first terms first.
-        The pre-filter keeps the postings from the chosen countries."""
-        self._search_cap = self._searches + self.settings.linkedin_remote_search_requests
-        place = remote_place(query.remote_countries or [query.country or "United Kingdom"])
+        """Remote postings in the search country, one page per term through LinkedIn's own
+        remote filter (`SearchQuery.remote_pass`; user's decision 2026-12-03: the search
+        country only, never a region or worldwide). Run after `fetch`, it keeps that search's
+        waits and refusals and adds only `linkedin_remote_search_requests` pages, the first
+        terms first, within `linkedin_max_requests`. A card counts as remote only when its own
+        text says so (`_search`)."""
+        self._search_cap = min(
+            self._searches + self.settings.linkedin_remote_search_requests,
+            self.settings.linkedin_max_requests,
+        )
+        place = query.country or "United Kingdom"
         jobs: dict[str, JobPosting] = {}
         for term in query.search_terms():
             if self._refused or self._searches >= self._search_cap:
@@ -228,7 +224,10 @@ class LinkedInSource:
             cards = parse_linkedin_cards(body)
             for job in cards:
                 job.within_search_area = bool(query.locations or query.country)
-                if mode is not None:
+                # LinkedIn's remote filter lets onsite jobs through (user's report 2026-12-03:
+                # onsite posts in Singapore and Boston came back as remote), so a card is
+                # remote only when its own text says so (user's decision 2026-12-03).
+                if mode is not None and mode != "remote":
                     job.work_arrangement = mode
             found += cards
             if len(cards) < LINKEDIN_PAGE:
@@ -236,13 +235,10 @@ class LinkedInSource:
         return found
 
     def enrich(self, job: JobPosting) -> JobPosting:
-        """The full posting, for at most `linkedin_max_details` shortlisted jobs per search."""
-        if self._refused or self._details >= self.settings.linkedin_max_details:
+        """The full posting, for at most `linkedin_max_details` shortlisted jobs per search,
+        within the search's `linkedin_max_requests`."""
+        if self._details >= self.settings.linkedin_max_details or not self.spend_request():
             return job
-        if resting(self.settings, LINKEDIN):
-            self._refused = True
-            return job
-        self._details += 1
         try:
             body = self._get(LINKEDIN_POSTING.format(id=job.id.split(":")[-1]))
         except SourceError as exc:
@@ -253,6 +249,20 @@ class LinkedInSource:
                 self._refused = True
             raise
         return job.model_copy(update=linkedin_details(body, job))
+
+    def spend_request(self) -> bool:
+        """Take one request from the search's LinkedIn allowance (`linkedin_max_requests`, search
+        pages included); False when it is used up, LinkedIn refused, or it is resting. Chrome
+        asks here before opening a LinkedIn posting: the same computer, the same patience."""
+        if self._refused:
+            return False
+        if resting(self.settings, LINKEDIN):
+            self._refused = True
+            return False
+        if self._searches + self._details >= self.settings.linkedin_max_requests:
+            return False
+        self._details += 1
+        return True
 
     def _get(self, url: str, **kwargs: Any) -> str:
         """GET that waits when LinkedIn asks to slow down (429/999, honouring Retry-After) and

@@ -26,6 +26,11 @@ For any other careers page, `careers_page` reads schema.org `JobPosting` JSON-LD
 Workday, iCIMS, SmartRecruiters and BambooHR list jobs first and open at most
 `settings.company_max_details` of them per company, the ones whose title fits the search.
 
+Workday limits a computer across all its employers' sites (user's report 2026-12-03), so its
+requests are paced per data centre (`base.pace_key`), a search with a date window lists each
+board's newest postings once instead of searching term by term, and a "too many requests"
+stops that data centre for the search and rests it between searches (`sources.rest`).
+
 Companies are listed in `data/companies.json` (see data/examples/companies.example.json):
     [{"name": "Acme", "ats": "greenhouse", "token": "acme"},
      {"name": "GSK", "ats": "workday", "url": "https://gsk.wd5.myworkdayjobs.com/GSKCareers"},
@@ -56,6 +61,7 @@ from src.cv.models import WorkArrangement
 from src.jobs.countries import ANYWHERE, countries_named, remote_country_ok
 from src.jobs.models import JobPosting, SearchQuery
 from src.jobs.sources.base import (
+    BLOCKED_PREFIX,
     HttpFetcher,
     SourceError,
     country_code,
@@ -66,8 +72,10 @@ from src.jobs.sources.base import (
     located_in,
     parse_date,
     posting_from_jsonld,
+    slow_down_status,
 )
 from src.jobs.sources.career_sites import CareerSiteFeeds, phenom_site
+from src.jobs.sources.rest import rest, resting
 
 AtsKind = Literal[
     "greenhouse",
@@ -102,6 +110,8 @@ URL_KINDS = (
 )  # boards identified by a URL, not a slug
 WORKDAY_PAGE = 20  # Workday's maximum page size
 WORKDAY_MAX_LISTED = 200  # per search term; titles are shortlisted before opening any
+WORKDAY_RECENT_MAX = 100  # newest postings listed per board when the search has a date window
+WORKDAY_TERMS = 4  # terms searched per board when it has none
 ICIMS_MAX_PAGES = 5
 _WORKDAY_URL = re.compile(
     r"https://(?P<tenant>[\w-]+)\.(?P<dc>wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?"
@@ -685,6 +695,38 @@ class CompanyCareersSource(CareerSiteFeeds):
         api = (
             f"https://{m['tenant']}.{m['dc']}.myworkdayjobs.com/wday/cxs/{m['tenant']}/{m['site']}"
         )
+        servers = f"workday:{m['dc']}"  # Workday refuses a computer per data centre
+        if why := resting(self.settings, servers):
+            raise SourceError(f"{BLOCKED_PREFIX}: Workday's {m['dc']} careers sites are {why}")
+        try:
+            listed, places = self._workday_listing(api, query)
+        except SourceError as exc:
+            self._refused(exc, servers)
+            raise
+        jobs: list[JobPosting] = []
+        for path in self._shortlist(query, listed):
+            if resting(self.settings, servers):
+                break  # another board on these servers was refused meanwhile
+            try:
+                jobs.append(self._workday_job(c, api, m["tenant"], path, places))
+            except SourceError as exc:
+                if not self._refused(exc, servers):
+                    raise
+                self.errors[c.name] = str(exc)  # keep what was read; ask no more
+                break
+        return jobs
+
+    def _refused(self, exc: SourceError, servers: str) -> bool:
+        """Whether `exc` was a "too many requests"; if so the servers rest (`sources.rest`)."""
+        if slow_down_status(exc) is None:
+            return False
+        rest(self.settings, servers, "too many requests")
+        return True
+
+    def _workday_listing(self, api: str, query: SearchQuery) -> tuple[dict[str, str], list[str]]:
+        """(externalPath -> title, searched places). With a date window, the board's newest
+        postings once (user's decision 2026-12-03: one listing, not a search per term); else
+        the first `WORKDAY_TERMS` terms."""
         places = country_names(query.country) or [p.lower() for p in query.locations]
         facets: dict[str, list[str]] | None = {}
         if places:
@@ -693,18 +735,17 @@ class CompanyCareersSource(CareerSiteFeeds):
             ).json()
             facets = workday_location_facets(first.get("facets") or [], places)
         if facets is None:
-            return []  # the board's country filter has no entry for the searched country
-        listed: dict[str, str] = {}
-        terms = query.search_terms()
-        per_term = max(WORKDAY_PAGE, WORKDAY_MAX_LISTED // len(terms))  # 16 CV terms: 1 page each
+            return {}, places  # the board's country filter has no entry for the searched country
         away = None if facets or self.open_abroad else elsewhere(query)
+        if query.posted_within_days:
+            days = query.posted_within_days
+            return self._workday_list(api, facets, "", days, WORKDAY_RECENT_MAX, away), places
+        listed: dict[str, str] = {}
+        terms = query.search_terms()[:WORKDAY_TERMS]
+        per_term = max(WORKDAY_PAGE, WORKDAY_MAX_LISTED // len(terms))
         for term in terms:
-            found = self._workday_list(api, facets, term, query.posted_within_days, per_term, away)
-            listed.update(found)
-        return [
-            self._workday_job(c, api, m["tenant"], path, places)
-            for path in self._shortlist(query, listed)
-        ]
+            listed.update(self._workday_list(api, facets, term, None, per_term, away))
+        return listed, places
 
     def _workday_list(
         self,
@@ -715,9 +756,12 @@ class CompanyCareersSource(CareerSiteFeeds):
         max_listed: int = WORKDAY_MAX_LISTED,
         away: Callable[[str], bool] | None = None,
     ) -> dict[str, str]:
-        """externalPath -> title for one search term, paging up to WORKDAY_MAX_LISTED and
-        skipping postings older than `max_days` (their "Posted 3 Days Ago" label) and, when
-        given, those whose listed `locationsText` is `away` (based elsewhere)."""
+        """externalPath -> title for one search term ("" lists the newest postings), paging up
+        to `max_listed` and skipping postings older than `max_days` (their "Posted 3 Days Ago"
+        label) and, when given, those whose listed `locationsText` is `away` (based
+        elsewhere). A page with nothing recent ends the listing. UNVERIFIED: an empty search
+        is assumed to list newest first, as careers sites show it; if not, `max_listed`
+        still bounds it."""
         listed: dict[str, str] = {}
         total = max_listed
         for offset in range(0, max_listed, WORKDAY_PAGE):
@@ -726,15 +770,19 @@ class CompanyCareersSource(CareerSiteFeeds):
             if offset == 0:
                 total = int(data.get("total") or 0)  # later pages report 0
             page = data.get("jobPostings") or []
+            recent = [
+                p
+                for p in page
+                if max_days is None or workday_age_days(p.get("postedOn")) <= max_days
+            ]
             listed.update(
                 {
                     p["externalPath"]: p.get("title", "")
-                    for p in page
-                    if (max_days is None or workday_age_days(p.get("postedOn")) <= max_days)
-                    and not (away and away(str(p.get("locationsText") or "")))
+                    for p in recent
+                    if not (away and away(str(p.get("locationsText") or "")))
                 }
             )
-            if len(page) < WORKDAY_PAGE or offset + WORKDAY_PAGE >= total:
+            if len(page) < WORKDAY_PAGE or offset + WORKDAY_PAGE >= total or not recent:
                 break
         return listed
 

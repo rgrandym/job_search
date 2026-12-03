@@ -31,11 +31,16 @@ from src.jobs.sources.public_boards import (
     annual_salary,
     parse_jobs_ac_uk,
     parse_linkedin_cards,
-    remote_place,
 )
 
 
-def _card(job_id: int, title: str, company: str = "Acme Bio", day: str = "2026-09-28") -> str:
+def _card(
+    job_id: int,
+    title: str,
+    company: str = "Acme Bio",
+    day: str = "2026-09-28",
+    where: str = "Oxford, England, United Kingdom",
+) -> str:
     return f"""<li>
 <div class="base-card relative w-full base-search-card base-search-card--link job-search-card"
   data-entity-urn="urn:li:jobPosting:{job_id}">
@@ -49,7 +54,7 @@ def _card(job_id: int, title: str, company: str = "Acme Bio", day: str = "2026-0
       <a class="hidden-nested-link" href="https://uk.linkedin.com/company/acme">{company}</a>
     </h4>
     <div class="base-search-card__metadata">
-      <span class="job-search-card__location">Oxford, England, United Kingdom</span>
+      <span class="job-search-card__location">{where}</span>
       <span class="job-search-card__salary-info">£55,000.00 - £65,000.00</span>
       <time class="job-search-card__listdate" datetime="{day}">4 days ago</time>
     </div>
@@ -84,7 +89,11 @@ def test_linkedin_search_tags_workplace_pages_and_stops_on_refusal(settings: Set
         start = int(params["start"])
         mode = int(params.get("f_WT", "0"))
         count = 10 if start == 0 else 3
-        cards = "".join(_card(mode * 1000 + start + i, f"Scientist {i}") for i in range(count))
+        # LinkedIn's remote filter lets onsite jobs through: only some cards say remote
+        said = {i: " (Remote)" if mode == 2 and i % 2 else "" for i in range(count)}
+        cards = "".join(
+            _card(mode * 1000 + start + i, f"Scientist {i}{said[i]}") for i in range(count)
+        )
         return httpx.Response(200, text=cards)
 
     source = LinkedInSource(HttpFetcher(settings, _client(handler)), settings)
@@ -101,7 +110,8 @@ def test_linkedin_search_tags_workplace_pages_and_stops_on_refusal(settings: Set
     assert first["distance"] == "25" and first["f_TPR"] == f"r{30 * 86400}"
     remote = [j for j in jobs if j.work_arrangement == "remote"]
     hybrid = [j for j in jobs if j.work_arrangement == "hybrid"]
-    assert len(remote) == 13  # page of 10, then a short page ends the term
+    assert len(remote) == 6  # only the cards that say remote (user's decision 2026-12-03)
+    assert len([j for j in jobs if j.work_arrangement == "onsite"]) == 7
     assert len(hybrid) == 10  # refused on page 2: what was found is kept
     assert all(j.within_search_area for j in jobs)
     assert "search" in source.errors
@@ -121,17 +131,19 @@ def test_linkedin_search_pages_are_capped_to_leave_room_for_postings(settings: S
     assert len(pages) == 4 and "search" not in source.errors  # a budget, not a refusal
 
 
-def test_linkedin_runs_one_remote_search_for_every_country(settings: Settings) -> None:
-    """One remote search covering the chosen countries, through LinkedIn's remote filter, one
-    page per term within `linkedin_remote_search_requests`; the main search's allowance and
-    errors are left alone (user's decision 2026-12-02: never country by country)."""
+def test_linkedin_runs_one_remote_search_in_the_search_country(settings: Settings) -> None:
+    """User's decision 2026-12-03: the remote search asks for the search country only, never a
+    region or worldwide (that returned onsite jobs abroad and got the search blocked), one page
+    per term within `linkedin_remote_search_requests`, and keeps only cards that say remote."""
     asked: list[tuple[str, str, str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         params = request.url.params
         asked.append((params["keywords"], params["location"], params.get("f_WT")))
         start = int(params["start"])
-        return httpx.Response(200, text="".join(_card(start + i, "Scientist") for i in range(10)))
+        cards = [_card(start + 1, "Scientist (Remote)", where="United Kingdom")]
+        cards += [_card(start + i, "Scientist", where="Singapore, Singapore") for i in (2, 3)]
+        return httpx.Response(200, text="".join(cards))
 
     capped = settings.model_copy(
         update={"linkedin_max_search_requests": 2, "linkedin_remote_search_requests": 2}
@@ -142,21 +154,38 @@ def test_linkedin_runs_one_remote_search_for_every_country(settings: Settings) -
         country="United Kingdom",
         locations=["Oxford"],
         include_remote=True,
-        remote_countries=["United Kingdom", "Spain"],
+        remote_countries=["United Kingdom", "Spain", "United States"],
     )
     source.fetch(query)
     remote = query.remote_pass()
     assert remote is not None
-    jobs = source.fetch_remote(remote)
-    assert asked[2:] == [("Chemist", "Europe", "2"), ("Biologist", "Europe", "2")]
-    assert jobs and all(j.work_arrangement == "remote" for j in jobs)
+    found = source.fetch_remote(remote)
+    assert asked[-2:] == [("Chemist", "United Kingdom", "2"), ("Biologist", "United Kingdom", "2")]
+    assert {j.work_arrangement for j in found if "Remote" in j.title} == {"remote"}
+    assert {j.work_arrangement for j in found if "Remote" not in j.title} == {"onsite"}
     assert "search" not in source.errors
 
 
-def test_linkedin_remote_place_covers_the_chosen_countries() -> None:
-    assert remote_place(["Spain"]) == "Spain"
-    assert remote_place(["United Kingdom", "Germany"]) == "Europe"
-    assert remote_place(["United Kingdom", "United States"]) == "Worldwide"
+def test_linkedin_search_pages_and_postings_share_one_allowance(settings: Settings) -> None:
+    """User's decision 2026-12-03: never being blocked comes before breadth. Search pages and
+    postings opened, by HTTP or Chrome (`spend_request`), share `linkedin_max_requests`."""
+    hits: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hits.append(request.url.path)
+        if "seeMoreJobPostings" in request.url.path:
+            return httpx.Response(200, text="".join(_card(100 + i, "Scientist") for i in range(10)))
+        return httpx.Response(200, text="<div class='show-more-less-html__markup'>Full</div>")
+
+    capped = settings.model_copy(
+        update={"linkedin_max_search_requests": 3, "linkedin_max_requests": 5}
+    )
+    source = LinkedInSource(HttpFetcher(capped, _client(handler)), capped)
+    jobs = source.fetch(SearchQuery(titles=["Chemist", "Biologist", "Physicist"]))
+    for job in jobs[:4]:
+        source.enrich(job)
+    assert len(hits) == 5  # 3 search pages + 2 postings, then the allowance is used
+    assert source.spend_request() is False  # Chrome asks too, and is refused
 
 
 def test_linkedin_waits_when_asked_to_slow_down_then_resumes(
@@ -949,3 +978,18 @@ def test_source_problems_are_reported_in_plain_words() -> None:
     company = report["company"].detail or ""
     assert company.startswith("blocked by GSK") and "1 other error(s)" in company
     assert "1 posting(s) not opened" in (report["linkedin_search"].detail or "")
+
+
+def test_chrome_leaves_a_site_alone_while_the_site_itself_rests(settings: Settings) -> None:
+    """User's report 2026-12-03: after LinkedIn refused this computer's searches, Chrome went on
+    opening its postings and met a human check. The site resting rests Chrome there too."""
+    from src.jobs.sources import rest
+    from src.jobs.sources.browser import BrowserFetcher
+
+    started: list[list[str]] = []
+    on = settings.model_copy(update={"browser_enabled": True})
+    fetcher = BrowserFetcher(on, chrome="/chrome", run=lambda cmd, _t: started.append(cmd) or "")
+    rest.rest(settings, "linkedin", "too many requests")
+    with pytest.raises(SourceError, match="resting"):
+        fetcher.page("https://www.linkedin.com/jobs/view/42")
+    assert started == []

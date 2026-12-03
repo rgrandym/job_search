@@ -165,7 +165,9 @@ class BrowserFetcher:
             raise SourceError("Chrome is not available")
         if self._strikes.get(host, 0) >= self.settings.browser_host_strikes:
             raise SourceError(f"{host} asked to verify a human earlier: paste the description")
-        why = resting(self.settings, _browser_key(host))
+        # The site itself resting (it refused this computer) rests Chrome there too: the same
+        # address, so asking from Chrome only prolongs the refusal.
+        why = resting(self.settings, _browser_key(host)) or resting(self.settings, site_of(host))
         if why:  # its challenge last time stands for a while (`sources.rest`)
             raise SourceError(f"Chrome on {host} is {why}: paste the description")
         if not any(h in host for h in NO_ROBOTS_HOSTS) and not self.http.allowed(url):

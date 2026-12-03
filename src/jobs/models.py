@@ -78,17 +78,17 @@ class SearchQuery(BaseModel):
 
     def remote_pass(self) -> SearchQuery | None:
         """The one extra search a source with its own remote filter runs: remote postings with
-        no city and no radius to hide them (user's decision 2026-11-26), across every remote
-        country at once, never country by country (2026-12-02); the source picks the place
-        that covers them. None when the first search already covered it (no city, and no
-        remote country beyond the search country) or remote was not asked for."""
-        others = [c for c in self.remote_countries if c != self.country]
-        if not self.include_remote or not (self.locations or others):
+        no city and no radius to hide them (user's decision 2026-11-26), in the search country
+        only (user's decision 2026-12-03: a region-wide or worldwide remote search returned
+        onsite jobs abroad and got LinkedIn to block the search). Remote postings from the
+        other `remote_countries` come from sources that list them anyway (employer feeds,
+        alert emails). None when the first search already covered the country (no city) or
+        remote was not asked for."""
+        if not self.include_remote or not self.locations:
             return None
-        chosen = self.remote_countries or ([self.country] if self.country else [])
         return self.model_copy(
             update={
-                "country": chosen[0] if len(chosen) == 1 else None,
+                "country": self.country or next(iter(self.remote_countries), None),
                 "locations": [],
                 "distance_miles": None,
                 "work_arrangements": ["remote"],
