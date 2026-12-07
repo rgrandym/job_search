@@ -1008,7 +1008,40 @@ def test_workday_refusal_keeps_what_was_read_and_rests_its_data_centre(settings:
     assert len(seen) == asked  # same data centre: nothing asked while it rests
 
 
-def test_workday_sites_are_paced_per_data_centre() -> None:
-    assert pace_key("gsk.wd5.myworkdayjobs.com") == "wd5.myworkdayjobs.com"
-    assert pace_key("pfizer.wd1.myworkdayjobs.com") == "wd1.myworkdayjobs.com"
+def test_workday_sites_share_one_pace_robots_included(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-07: paced per data centre, with robots.txt unpaced, wd1, wd3 and wd5 all refused
+    within half a second."""
+    assert pace_key("gsk.wd5.myworkdayjobs.com") == "myworkdayjobs.com"
+    assert pace_key("pfizer.wd1.myworkdayjobs.com") == "myworkdayjobs.com"
+    http, seen = _http(settings, {"/robots.txt": "", "/x": {}})
+    turns: list[str] = []
+    monkeypatch.setattr(http, "_wait_turn", turns.append)
+    http.get("https://gsk.wd5.myworkdayjobs.com/x", check_robots=True)
+    assert len(turns) == len(seen) == 2
+
+
+def test_workday_boards_waiting_their_turn_are_not_asked_after_a_refusal(
+    settings: Settings,
+) -> None:
+    posts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="")
+        posts.append(request.url.host)
+        return httpx.Response(429)
+
+    http = HttpFetcher(settings, httpx.Client(transport=httpx.MockTransport(handler)))
+    boards = [
+        CompanyBoard(name=n, ats="workday", url=f"https://{n}.wd5.myworkdayjobs.com/Careers")
+        for n in ("a", "b", "c", "d")
+    ]
+    source = CompanyCareersSource(boards, http, settings)
+    assert source.fetch(SearchQuery(titles=["Scientist"], posted_within_days=3)) == []
+    assert len(posts) == 1 and len(source.errors) == 4
+
+
+def test_other_sites_are_paced_on_their_own() -> None:
     assert pace_key("boards-api.greenhouse.io") == "boards-api.greenhouse.io"

@@ -308,7 +308,11 @@ class GmailAlertSource:
                     and (not query.remote_only or job.work_arrangement == "remote")
                 ):
                     jobs.setdefault(job.id, job)
-        selected = list(jobs.values())[: query.limit]
+        # A date window already bounds them, and they are read from the cache: cutting at `limit`
+        # there dropped alert jobs unseen (2026-12-07: 336 in three days, 200 kept).
+        selected = list(jobs.values())
+        if query.posted_within_days is None:
+            selected = selected[: query.limit]
         self.fetched_ids = {job.id for job in selected}
         return selected
 

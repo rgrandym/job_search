@@ -1734,8 +1734,18 @@ def test_postings_without_requirements_can_be_read_later_or_pasted(
     _, saved = history.open_entry(ws, first.history_id)  # updated in place
     assert any(r.job.description == pasted.strip() for r in saved.report.all_results())
 
-    monkeypatch.setattr(search_service, "_enrich", lambda *_: {})  # nothing readable now
+    allowances: list[int] = []
+
+    def nothing_readable(*args: Any) -> dict[str, Any]:
+        allowances.append(args[3].linkedin_max_requests - args[3].linkedin_followup_requests)
+        return {}
+
+    monkeypatch.setattr(search_service, "_enrich", nothing_readable)
     again = asyncio.run(search_service.recheck_postings(ws, first.history_id))
+    asyncio.run(search_service.recheck_postings(ws, first.history_id, automatic=True))
+    # The follow-up a search starts itself stays within what that search left of LinkedIn's.
+    limits = ws.settings
+    assert allowances == [limits.linkedin_max_requests, limits.linkedin_followup_requests]
     assert again.report.all_results()  # unchanged, and says so in the progress log
 
 

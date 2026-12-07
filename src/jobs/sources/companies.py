@@ -27,7 +27,7 @@ Workday, iCIMS, SmartRecruiters and BambooHR list jobs first and open at most
 `settings.company_max_details` of them per company, the ones whose title fits the search.
 
 Workday limits a computer across all its employers' sites (user's report 2026-12-03), so its
-requests are paced per data centre (`base.pace_key`), a search with a date window lists each
+boards are read one at a time, at one pace (`base.pace_key`), a search with a date window lists each
 board's newest postings once instead of searching term by term, and a "too many requests"
 stops that data centre for the search and rests it between searches (`sources.rest`).
 
@@ -44,6 +44,7 @@ from __future__ import annotations
 import contextvars
 import html
 import re
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -327,6 +328,7 @@ class CompanyCareersSource(CareerSiteFeeds):
         self.errors: dict[str, str] = {}
         # Open postings based abroad too (the candidate would relocate): set by the search.
         self.open_abroad = False
+        self._workday_turn = threading.Lock()  # one Workday board at a time
 
     def fetch(self, query: SearchQuery) -> list[JobPosting]:
         if not self.companies:
@@ -690,6 +692,11 @@ class CompanyCareersSource(CareerSiteFeeds):
     # -------------------------------------------------------------- careers-site endpoints
 
     def _workday(self, c: CompanyBoard, query: SearchQuery) -> list[JobPosting]:
+        """One board at a time, so a refusal is known before the next board asks."""
+        with self._workday_turn:
+            return self._workday_board(c, query)
+
+    def _workday_board(self, c: CompanyBoard, query: SearchQuery) -> list[JobPosting]:
         m = _WORKDAY_URL.match(c.url or "")
         assert m is not None  # checked by CompanyBoard
         api = (

@@ -507,12 +507,16 @@ async def recheck_postings(
     emit: Emit = _noop,
     usage_sink: UsageSink | None = None,
     run_id: str | None = None,
+    automatic: bool = False,
 ) -> SearchOutcome:
     """Read the full posting of results whose requirements could not be checked (`job_ids`,
     or every such result) and judge them again with their requirements; or judge one job on
-    the `description` the user pasted. Other verdicts are kept; the history entry is updated."""
+    the `description` the user pasted. Other verdicts are kept; the history entry is updated.
+    `automatic`: the follow-up a search starts itself, within that search's LinkedIn allowance."""
     async with _running(run_id):
-        return await _stoppable(_recheck(ws, history_id, job_ids, description, emit, usage_sink))
+        return await _stoppable(
+            _recheck(ws, history_id, job_ids, description, emit, usage_sink, automatic)
+        )
 
 
 async def _recheck(
@@ -522,6 +526,7 @@ async def _recheck(
     description: str | None,
     emit: Emit,
     usage_sink: UsageSink | None,
+    automatic: bool = False,
 ) -> SearchOutcome:
     t0 = time.monotonic()
     req, outcome = history.open_entry(ws, history_id)
@@ -534,7 +539,7 @@ async def _recheck(
     ]  # fmt: skip
     if not targets:
         raise ValueError("No job in this search is waiting for its full posting")
-    fresh = await _read_postings(ws, targets, description, outcome.errors, emit)
+    fresh = await _read_postings(ws, targets, description, outcome.errors, emit, automatic)
     if not fresh:
         await _say(emit, "enrich", "No fuller posting could be read; paste its text instead")
         return await _finish(outcome, emit)
@@ -551,6 +556,7 @@ async def _read_postings(
     description: str | None,
     errors: dict[str, str],
     emit: Emit,
+    automatic: bool = False,
 ) -> dict[str, JobPosting]:
     """The pasted text for one job, or the full postings that could be read now."""
     if description is not None:
@@ -567,7 +573,15 @@ async def _read_postings(
     found: dict[str, str] = {}
     jobs = [r.job for r in targets]
     # Results are already on screen: this may take longer and wait out LinkedIn's slow-downs.
-    settings = ws.settings.model_copy(update={"enrich_budget_s": ws.settings.recheck_budget_s})
+    settings = ws.settings.model_copy(
+        update={
+            "enrich_budget_s": ws.settings.recheck_budget_s,
+            "linkedin_max_requests": ws.settings.linkedin_followup_requests
+            if automatic
+            else ws.settings.linkedin_max_requests,
+            "linkedin_followup_requests": 0,  # nothing follows a recheck
+        }
+    )
     read = await _until_stopped(
         asyncio.to_thread(_enrich, jobs, sources, found, settings, True, _thread_note(emit)),
         {},
@@ -1794,7 +1808,10 @@ def _read_one(
         try:
             read = reader.enrich(full)
         except SourceError as exc:
-            errors[f"enrich {job.id}"] = str(exc)
+            # The employer's feed is a shortcut: its refusal is not the
+            # board's, which is asked next.
+            if reader.name != EmployerFeedReader.name:
+                errors[f"enrich {job.id}"] = str(exc)
             continue
         if read is not full:
             full, by = read, READER_NAMES.get(reader.name, reader.name)

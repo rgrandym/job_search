@@ -178,13 +178,17 @@ def test_linkedin_search_pages_and_postings_share_one_allowance(settings: Settin
         return httpx.Response(200, text="<div class='show-more-less-html__markup'>Full</div>")
 
     capped = settings.model_copy(
-        update={"linkedin_max_search_requests": 3, "linkedin_max_requests": 5}
+        update={
+            "linkedin_max_search_requests": 3,
+            "linkedin_max_requests": 7,
+            "linkedin_followup_requests": 2,
+        }
     )
     source = LinkedInSource(HttpFetcher(capped, _client(handler)), capped)
     jobs = source.fetch(SearchQuery(titles=["Chemist", "Biologist", "Physicist"]))
     for job in jobs[:4]:
         source.enrich(job)
-    assert len(hits) == 5  # 3 search pages + 2 postings, then the allowance is used
+    assert len(hits) == 5  # 3 search pages + 2 postings, then 2 are left for the follow-up
     assert source.spend_request() is False  # Chrome asks too, and is refused
 
 
@@ -285,7 +289,7 @@ def test_totaljobs_reads_the_embedded_result_list(settings: Settings) -> None:
         {
             "id": 2,
             "title": "Lab Technician",
-            "url": "/job/x/y-job2",
+            "url": "https://www.totaljobs.com/job/x/y-job2?rltr=2_2_25_seorl",
             "salary": "£14 - £16 per hour",
         },
     ]
@@ -307,6 +311,7 @@ def test_totaljobs_reads_the_embedded_result_list(settings: Settings) -> None:
     assert first.id == "totaljobs:108066339" and first.company == "Manpower UK"
     assert first.salary_max == 42000 and first.within_search_area
     assert first.url == "https://www.totaljobs.com/job/analytical-chemist/manpower-uk-job108066339"
+    assert jobs[1].url == "https://www.totaljobs.com/job/x/y-job2"  # full links since 2026-12
     assert jobs[1].salary_range is None  # an hourly rate is not an annual salary
 
 

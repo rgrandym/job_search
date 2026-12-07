@@ -60,7 +60,7 @@ export function useSearchRunner() {
     if (followUp && autoFollowUp) {
       const { historyId, jobIds } = followUp;
       await start(`Reading the full postings of ${jobIds.length} job(s) to check…`, (id) =>
-        api.recheckStream({ history_id: historyId, run_id: id, job_ids: jobIds }, onEvent), true, false);
+        api.recheckStream({ history_id: historyId, run_id: id, job_ids: jobIds, automatic: true }, onEvent), true, false);
     }
   };
 

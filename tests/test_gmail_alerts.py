@@ -11,7 +11,7 @@ import pytest
 from pydantic import SecretStr
 
 from src.core.config import Settings
-from src.jobs.models import SearchQuery
+from src.jobs.models import JobPosting, SearchQuery
 from src.jobs.sources.base import HttpFetcher, SourceError
 from src.jobs.sources.gmail_alerts import GMAIL_SCOPE, GmailAlertSource, GmailAuth, GmailToken
 
@@ -191,3 +191,30 @@ def test_gmail_source_requires_selected_cv(settings: Settings) -> None:
     )
     with pytest.raises(SourceError, match="Select a CV"):
         GmailAlertSource(settings, cv_key=None)
+
+
+def test_gmail_alerts_in_a_date_window_are_not_cut_at_the_limit(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-07: 336 alert jobs in three days, cut to 200 before any was looked at."""
+    settings = _settings(settings)
+    jobs = [
+        JobPosting(id=f"indeed:{i}", title="Scientist", company=f"C{i}", source="indeed_alert")
+        for i in range(5)
+    ]
+    http = HttpFetcher(
+        settings, httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200)))
+    )
+    GmailAuth(settings, http)._save(
+        GmailToken(
+            account="alerts@example.com",
+            access_token=SecretStr("access"),
+            refresh_token=SecretStr("refresh"),
+            expires_at=time.time() + 3600,
+        )
+    )
+    source = GmailAlertSource(settings, http, cv_key="cv")
+    monkeypatch.setattr(source, "_message_ids", lambda _: ["m"])
+    monkeypatch.setattr(source, "_message_jobs", lambda *_: jobs)
+    assert len(source.fetch(SearchQuery(limit=2, posted_within_days=3))) == 5
+    assert len(source.fetch(SearchQuery(limit=2))) == 2

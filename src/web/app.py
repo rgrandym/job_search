@@ -1089,6 +1089,7 @@ class RecheckRequest(BaseModel):
     job_ids: list[str] | None = None  # None: every result whose requirements were not checked
     description: str | None = None  # the posting's text, pasted by the user (one job)
     run_id: str | None = None
+    automatic: bool = False  # started by the search itself, not by the user
 
 
 @app.post("/api/search/recheck/stream")
@@ -1104,6 +1105,7 @@ async def recheck_stream(body: RecheckRequest) -> StreamingResponse:
             emit,
             usage,
             body.run_id,
+            body.automatic,
         )  # fmt: skip
     )
 

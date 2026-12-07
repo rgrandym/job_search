@@ -23,8 +23,9 @@ stands rests LinkedIn between searches (`sources.rest`). The others are read
 within their robots.txt; Totaljobs disallows paging a radius search, so only page 1 is read.
 
 UNVERIFIED: LinkedIn's markup and its `f_WT` / `f_TPR` filters are mapped from its public pages
-as commonly documented, not checked against a live response; Totaljobs posting pages refused
-connections when checked (2026-10-02), so its `enrich` gives up quietly after one failure.
+as commonly documented, not checked against a live response. Totaljobs posting pages carried
+their JSON-LD when checked (2026-12-07; they refused connections on 2026-10-02), so its `enrich`
+still gives up after one failure.
 The Totaljobs, jobs.ac.uk and NHS Jobs listings were checked against live responses.
 """
 
@@ -36,7 +37,7 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from src.core.config import Settings, get_settings
 from src.cv.models import WorkArrangement
@@ -236,7 +237,7 @@ class LinkedInSource:
 
     def enrich(self, job: JobPosting) -> JobPosting:
         """The full posting, for at most `linkedin_max_details` shortlisted jobs per search,
-        within the search's `linkedin_max_requests`."""
+        within the search's `linkedin_max_requests` (less what its follow-up keeps)."""
         if self._details >= self.settings.linkedin_max_details or not self.spend_request():
             return job
         try:
@@ -259,7 +260,8 @@ class LinkedInSource:
         if resting(self.settings, LINKEDIN):
             self._refused = True
             return False
-        if self._searches + self._details >= self.settings.linkedin_max_requests:
+        kept = self.settings.linkedin_followup_requests
+        if self._searches + self._details >= self.settings.linkedin_max_requests - kept:
             return False
         self._details += 1
         return True
@@ -449,6 +451,13 @@ _PRELOADED = re.compile(
 )
 
 
+def _totaljobs_url(link: Any) -> str | None:
+    """A result's own link without its tracking query. The site lists full links since 2026-12
+    (relative before): only relative ones were read, so no posting had a link or could be opened."""
+    url = urljoin(TOTALJOBS, str(link or "")).split("?")[0]
+    return url if url.startswith(f"{TOTALJOBS}/") else None
+
+
 def parse_totaljobs(page: str) -> list[JobPosting]:
     """Listings from the JSON a Totaljobs search page embeds for its own result list."""
     match = _PRELOADED.search(page)
@@ -475,7 +484,7 @@ def parse_totaljobs(page: str) -> list[JobPosting]:
                 ),
                 description=snippet,
                 salary_range=annual_salary(str(it.get("salary") or "")),
-                url=f"{TOTALJOBS}{it['url']}" if str(it.get("url", "")).startswith("/") else None,
+                url=_totaljobs_url(it.get("url")),
                 posted_at=parse_date(it.get("datePosted")),
                 source="totaljobs",
             )

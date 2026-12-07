@@ -103,7 +103,7 @@ const continueStream = (body: { history_id: string; run_id: string; switch?: boo
   streamOutcome("/api/search/continue/stream", body, onEvent);
 /** Read full postings (or judge pasted text) for results whose requirements were not checked. */
 const recheckStream = (
-  body: { history_id: string; run_id: string; job_ids?: string[]; description?: string },
+  body: { history_id: string; run_id: string; job_ids?: string[]; description?: string; automatic?: boolean },
   onEvent: (event: SearchStreamEvent) => void,
 ) => streamOutcome("/api/search/recheck/stream", body, onEvent);
 

@@ -166,6 +166,11 @@ class Settings(BaseSettings):
     linkedin_max_requests: int = Field(
         30, ge=1, description="Requests to LinkedIn per search: search pages and postings opened"
     )
+    # The follow-up that reads "To check" jobs starts as the search ends. With an allowance of its
+    # own it made the 31st request and LinkedIn refused (2026-12-07), so it uses part of this one.
+    linkedin_followup_requests: int = Field(
+        5, ge=0, description="Of linkedin_max_requests, kept for the search's automatic follow-up"
+    )
     # When LinkedIn asks to slow down (429/999) it stops at once (user's decision 2026-12-03:
     # every request retried while refused prolonged the block); a wait is only taken when set.
     linkedin_cooldown_s: float = Field(30.0, ge=0, description="Wait after a 429 (or Retry-After)")

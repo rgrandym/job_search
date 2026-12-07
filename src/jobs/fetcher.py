@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, TypeAdapter
 
@@ -160,6 +162,23 @@ def parse_posting(raw: str, job_id: str, llm: LLMProvider, source: str = "manual
     return job.model_copy(update={"id": job_id, "source": source, "description": raw})
 
 
+# Link parameters that say where a visitor came from, not which job it is.
+_TRACKING_PARAM = re.compile(
+    r"^(?:utm_\w+|trk\w*|trackingid|refid|rltr|src|source|gh_src|lever-source|position|pagenum)$",
+    re.IGNORECASE,
+)
+
+
+def _url_key(url: str) -> str:
+    """A posting's link without tracking parameters. The others stay: some sites name the job
+    only there (Indeed's alert links all share one path, and dropping the query merged hundreds
+    of different jobs into one; found 2026-12-07)."""
+    parts = urlsplit(url)
+    kept = [p for p in parts.query.split("&") if p and not _TRACKING_PARAM.match(p.split("=")[0])]
+    base = f"{parts.scheme}://{parts.netloc}{parts.path}".rstrip("/")
+    return f"{base}?{'&'.join(sorted(kept))}" if kept else base
+
+
 def dedupe(jobs: list[JobPosting]) -> list[JobPosting]:
     """Merge duplicates by identity or near-identical full text, keeping the richest copy."""
     kept: list[JobPosting] = []
@@ -173,7 +192,7 @@ def dedupe(jobs: list[JobPosting]) -> list[JobPosting]:
             ("key", company_key(job.company), title, (job.location or "").casefold()),
         ]
         if job.url:
-            keys.append(("url", job.url.split("?")[0].rstrip("/")))
+            keys.append(("url", _url_key(job.url)))
         hit = next((index[k] for k in keys if k in index), None)
         if hit is None and len(description) >= 200:
             for candidate in by_title.get(title, []):

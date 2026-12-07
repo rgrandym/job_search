@@ -596,6 +596,20 @@ def test_dedupe_prefers_richer_posting() -> None:
     assert fetcher.dedupe([partial, full]) == [full]
 
 
+def test_dedupe_keeps_jobs_whose_links_differ_only_in_the_query() -> None:
+    """2026-12-07: Indeed's alert links share one path, so hundreds of jobs became one."""
+    link = "https://uk.indeed.com/pagead/clk/dl?from=email&jrtk="
+    first = JobPosting(id="indeed:a", title="Scientist", company="Acme", url=f"{link}1")
+    second = JobPosting(id="indeed:b", title="Cell Biologist", company="Beta", url=f"{link}2")
+    assert fetcher.dedupe([first, second]) == [first, second]
+    page = "https://acme.com/jobs/7"
+    plain = JobPosting(id="x:1", title="Scientist", company="Acme", url=page)
+    tracked = JobPosting(
+        id="y:1", title="Scientist II", company="Acme Ltd", url=f"{page}?utm_source=z"
+    )
+    assert fetcher.dedupe([plain, tracked]) == [plain]
+
+
 def test_dedupe_merges_acronym_and_near_identical_full_text() -> None:
     body = "Investigate stem cell differentiation and lead six month research projects. " * 5
     first = JobPosting(

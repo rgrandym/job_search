@@ -190,14 +190,14 @@ def _request_error(method: str, url: str, exc: httpx.HTTPError) -> SourceError:
     return SourceError(f"{method} {url} failed: {exc}")
 
 
-_WORKDAY_HOST = re.compile(r"^[\w-]+\.(wd\d+\.myworkdayjobs\.com)$", re.IGNORECASE)
+_WORKDAY_HOST = re.compile(r"^[\w-]+\.wd\d+\.(myworkdayjobs\.com)$", re.IGNORECASE)
 
 
 def pace_key(host: str) -> str:
-    """The servers a host's requests are paced on: one key per Workday data centre
-    ("gsk.wd5.myworkdayjobs.com" -> "wd5.myworkdayjobs.com"), since Workday limits a computer
-    across its employers' sites (user's report 2026-12-03: GSK, Pfizer, Thermo Fisher, IQVIA
-    and BMS refused together); any other host is paced on its own."""
+    """The servers a host's requests are paced on: one key for all of Workday
+    ("gsk.wd5.myworkdayjobs.com" -> "myworkdayjobs.com"), since it limits a computer across its
+    employers' sites and data centres (2026-12-07: paced per data centre, wd1, wd3 and wd5
+    refused within half a second of each other); any other host is paced on its own."""
     m = _WORKDAY_HOST.match(host)
     return m.group(1).lower() if m else host
 
@@ -291,6 +291,8 @@ class HttpFetcher:
             cached = self._robots.get(root)
         if cached is None:
             rp = RobotFileParser()
+            self._wait_turn(parts.netloc)  # a request like any other to the site
+            _check_stopped()
             try:
                 resp = self.client.get(f"{root}/robots.txt")
                 rp.parse(resp.text.splitlines() if resp.status_code == 200 else [])
