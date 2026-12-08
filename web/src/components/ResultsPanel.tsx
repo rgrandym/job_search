@@ -221,7 +221,7 @@ export function ResultsPanel({ hasCv }: { hasCv: boolean }) {
       <div className="min-h-0 flex-1">
         {view === "results" ? <SearchResults hasCv={hasCv} savedAt={savedAt} tracked={tracker.data ?? []} focus={focus?.view === "results" ? focus : null} /> :
           view === "saved" ? <SavedJobs hasCv={hasCv} query={saved} /> :
-          view === "applied" ? <AppliedJobs query={tracker} focusId={focus?.view === "applied" ? focus.jobId : null} /> :
+          view === "applied" ? <AppliedJobs query={tracker} focusId={focus?.view === "applied" ? focus.jobId : null} focusAt={focus?.at} /> :
             view === "documents" ? <DocumentsView query={documents} /> : <CoverLettersPanel />}
       </div>
     </div>

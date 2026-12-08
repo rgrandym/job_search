@@ -21,6 +21,8 @@ interface PrefsState {
   batchTemplate: string;
   resultsView: ResultsView;
   resultTab: ResultTab;
+  /** Years opened or closed by hand in Applied (the newest year is open by default). */
+  appliedYears: Record<string, boolean>;
   /** The assistant's model ("quality", "screening", "model:<id>" or "claude-code:<id>"). */
   chatChoice: string;
   setTailor: (patch: Partial<TailorPrefs>) => void;
@@ -43,6 +45,7 @@ export const usePrefs = create<PrefsState>()(
       batchTemplate: "original",
       resultsView: "results",
       resultTab: "matches",
+      appliedYears: {},
       chatChoice: "quality",
       setTailor: (patch) => set((s) => ({ tailor: { ...s.tailor, ...patch } })),
       set: (patch) => set(patch),
@@ -58,6 +61,7 @@ export const usePrefs = create<PrefsState>()(
         batchTemplate: s.batchTemplate,
         resultsView: s.resultsView,
         resultTab: s.resultTab,
+        appliedYears: s.appliedYears,
         chatChoice: s.chatChoice,
       }),
     },
