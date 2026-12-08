@@ -28,8 +28,9 @@ Workday, iCIMS, SmartRecruiters and BambooHR list jobs first and open at most
 
 Workday limits a computer across all its employers' sites (user's report 2026-12-03), so its
 boards are read one at a time, at one pace (`base.pace_key`), a search with a date window lists each
-board's newest postings once instead of searching term by term, and a "too many requests"
-stops that data centre for the search and rests it between searches (`sources.rest`).
+board's newest postings once instead of searching term by term. A "too many requests" sets
+that data centre aside while the others are read; its boards are then tried once more, and only
+a second refusal rests it between searches (`sources.rest`).
 
 Companies are listed in `data/companies.json` (see data/examples/companies.example.json):
     [{"name": "Acme", "ats": "greenhouse", "token": "acme"},
@@ -45,6 +46,7 @@ import contextvars
 import html
 import re
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -72,11 +74,12 @@ from src.jobs.sources.base import (
     infer_arrangement,
     located_in,
     parse_date,
+    pause,
     posting_from_jsonld,
     slow_down_status,
 )
 from src.jobs.sources.career_sites import CareerSiteFeeds, phenom_site
-from src.jobs.sources.rest import rest, resting
+from src.jobs.sources.rest import answered, on_hold, rest
 
 AtsKind = Literal[
     "greenhouse",
@@ -112,6 +115,7 @@ URL_KINDS = (
 WORKDAY_PAGE = 20  # Workday's maximum page size
 WORKDAY_MAX_LISTED = 200  # per search term; titles are shortlisted before opening any
 WORKDAY_RECENT_MAX = 100  # newest postings listed per board when the search has a date window
+ASKED_TO_WAIT = "asked us to slow down"  # said of boards not asked because of it
 WORKDAY_TERMS = 4  # terms searched per board when it has none
 ICIMS_MAX_PAGES = 5
 _WORKDAY_URL = re.compile(
@@ -329,6 +333,14 @@ class CompanyCareersSource(CareerSiteFeeds):
         # Open postings based abroad too (the candidate would relocate): set by the search.
         self.open_abroad = False
         self._workday_turn = threading.Lock()  # one Workday board at a time
+        self._forget_refusals()
+
+    def _forget_refusals(self) -> None:
+        """A new search: no Workday data centre has refused yet."""
+        self._held: set[str] = set()  # data centres set aside for now
+        self._refusals: dict[str, int] = {}
+        self._again: set[str] = set()  # boards (`CompanyBoard.key`) to try once more
+        self._refused_at = 0.0
 
     def fetch(self, query: SearchQuery) -> list[JobPosting]:
         if not self.companies:
@@ -340,15 +352,35 @@ class CompanyCareersSource(CareerSiteFeeds):
                 boards.setdefault(c.key, c)  # a board shared by two entries is read once
         if not boards:
             raise SourceError("Every company job board is switched off")
-        # Each board runs in the caller's context, so a stopped search stops its requests.
-        runs = [(contextvars.copy_context(), c) for c in boards.values()]
-        with ThreadPoolExecutor(max_workers=self.settings.company_workers) as pool:
-            results = list(pool.map(lambda r: r[0].run(self._fetch_one, r[1], query), runs))
-        jobs = [j for found in results for j in found]
+        self._forget_refusals()
+        jobs = self._read_boards(list(boards.values()), query)
+        jobs += self._second_try([c for c in boards.values() if c.key in self._again], query)
+        jobs = list({j.id: j for j in jobs}.values())  # a board read twice
         jobs = [j for j in jobs if query.is_loosely_relevant(j) and query.is_recent(j)]
         if query.remote_only:
             jobs = [j for j in jobs if j.work_arrangement == "remote"]
         return jobs[: query.limit]
+
+    def _read_boards(self, boards: list[CompanyBoard], query: SearchQuery) -> list[JobPosting]:
+        # Each board runs in the caller's context, so a stopped search stops its requests.
+        runs = [(contextvars.copy_context(), c) for c in boards]
+        with ThreadPoolExecutor(max_workers=self.settings.company_workers) as pool:
+            results = list(pool.map(lambda r: r[0].run(self._fetch_one, r[1], query), runs))
+        return [j for found in results for j in found]
+
+    def _second_try(self, boards: list[CompanyBoard], query: SearchQuery) -> list[JobPosting]:
+        """Boards on Workday servers that asked us to slow down, once more after a pause (the
+        time spent reading the others counts). Servers that refuse again rest."""
+        if not boards:
+            return []
+        try:
+            pause(self._refused_at + self.settings.workday_retry_s - time.monotonic())
+        except SourceError:  # the search was stopped: keep what was read
+            return []
+        self._held.clear()
+        for c in boards:
+            self.errors.pop(c.name, None)
+        return self._read_boards(boards, query)
 
     def fetch_board(self, company: CompanyBoard, query: SearchQuery) -> list[JobPosting]:
         """One board's postings; raises SourceError (used by discovery to verify a board)."""
@@ -703,31 +735,42 @@ class CompanyCareersSource(CareerSiteFeeds):
             f"https://{m['tenant']}.{m['dc']}.myworkdayjobs.com/wday/cxs/{m['tenant']}/{m['site']}"
         )
         servers = f"workday:{m['dc']}"  # Workday refuses a computer per data centre
-        if why := resting(self.settings, servers):
+        if why := on_hold(self.settings, servers):
             raise SourceError(f"{BLOCKED_PREFIX}: Workday's {m['dc']} careers sites are {why}")
+        if servers in self._held:
+            self._again.add(c.key)
+            raise SourceError(
+                f"{BLOCKED_PREFIX}: Workday's {m['dc']} careers sites {ASKED_TO_WAIT}"
+            )
         try:
             listed, places = self._workday_listing(api, query)
         except SourceError as exc:
-            self._refused(exc, servers)
+            self._refused(exc, servers, c)
             raise
         jobs: list[JobPosting] = []
         for path in self._shortlist(query, listed):
-            if resting(self.settings, servers):
-                break  # another board on these servers was refused meanwhile
             try:
                 jobs.append(self._workday_job(c, api, m["tenant"], path, places))
             except SourceError as exc:
-                if not self._refused(exc, servers):
+                if not self._refused(exc, servers, c):
                     raise
                 self.errors[c.name] = str(exc)  # keep what was read; ask no more
-                break
+                return jobs
+        answered(self.settings, servers)
         return jobs
 
-    def _refused(self, exc: SourceError, servers: str) -> bool:
-        """Whether `exc` was a "too many requests"; if so the servers rest (`sources.rest`)."""
-        if slow_down_status(exc) is None:
+    def _refused(self, exc: SourceError, servers: str, c: CompanyBoard) -> bool:
+        """Whether `exc` was a "too many requests"; if so its servers are set aside, and rest
+        between searches (`sources.rest`) once they refused the second try too."""
+        slow = slow_down_status(exc)
+        if slow is None:
             return False
-        rest(self.settings, servers, "too many requests")
+        self._held.add(servers)
+        self._again.add(c.key)
+        self._refused_at = time.monotonic()
+        self._refusals[servers] = self._refusals.get(servers, 0) + 1
+        if self._refusals[servers] > 1:
+            rest(self.settings, servers, "too many requests")
         return True
 
     def _workday_listing(self, api: str, query: SearchQuery) -> tuple[dict[str, str], list[str]]:

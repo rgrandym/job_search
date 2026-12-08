@@ -135,6 +135,13 @@ class Settings(BaseSettings):
     company_max_details: int = Field(
         12, ge=1, description="Per company, postings opened one by one (Workday, iCIMS, ...)"
     )
+    # A search or recheck the user starts always asks every site (user's report 2026-12-08: being
+    # told to wait hours makes the app useless). What the app starts by itself leaves a site that
+    # recently refused alone (`sources/rest.py`).
+    keep_rests: bool = Field(False, description="Skip sites that recently refused us")
+    workday_retry_s: float = Field(
+        60.0, ge=0, description="After Workday's last refusal, wait before its one second try"
+    )
     learn_employers: int = Field(
         8,
         ge=0,
@@ -153,8 +160,9 @@ class Settings(BaseSettings):
     linkedin_max_pages: int = Field(3, ge=1, le=10, description="Result pages per search term")
     # LinkedIn refuses (429) after a burst of requests; capping the search pages leaves room to
     # open the shortlisted postings, whose text the job_matcher needs to check requirements.
+    # Titles come first (user's report 2026-12-08: 8 pages listed about a quarter fewer jobs).
     linkedin_max_search_requests: int = Field(
-        8, ge=1, description="Search result pages per search, over all terms and places"
+        12, ge=1, description="Search result pages per search, over all terms and places"
     )
     # The remote search (search country only) gets a small allowance on top of it: one page
     # per term, the most important terms first.
@@ -171,10 +179,11 @@ class Settings(BaseSettings):
     linkedin_followup_requests: int = Field(
         5, ge=0, description="Of linkedin_max_requests, kept for the search's automatic follow-up"
     )
-    # When LinkedIn asks to slow down (429/999) it stops at once (user's decision 2026-12-03:
-    # every request retried while refused prolonged the block); a wait is only taken when set.
-    linkedin_cooldown_s: float = Field(30.0, ge=0, description="Wait after a 429 (or Retry-After)")
-    linkedin_max_cooldowns: int = Field(0, ge=0, description="Waits per search before giving up")
+    # When LinkedIn asks to slow down (429/999), wait once and resume; a second refusal ends it.
+    # Stopping at the first one lost every posting of a search to a single 429 (2026-12-08),
+    # four waits (until 2026-12-03) kept asking a site that had made up its mind.
+    linkedin_cooldown_s: float = Field(60.0, ge=0, description="Wait after a 429 (or Retry-After)")
+    linkedin_max_cooldowns: int = Field(1, ge=0, description="Waits per search before giving up")
     linkedin_max_details: int = Field(
         60, ge=0, description="Shortlisted LinkedIn postings opened for the full text per search"
     )

@@ -15,7 +15,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from datetime import date, datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,6 +27,7 @@ from src.core.config import Settings, get_settings
 from src.core.llm.calls import abort_scope, call_group, is_cancelled, make_abortable
 from src.cv.models import WorkArrangement
 from src.jobs.models import JobPosting
+from src.tools.search_tools import field_term, tokenize, without_level
 
 
 class SourceError(RuntimeError):
@@ -101,7 +102,7 @@ def site_unavailable(detail: str | None) -> bool:
 BLOCKED_PREFIX = "blocked"
 RATE_LIMITED = (
     f"{BLOCKED_PREFIX}: too many requests from this computer; the site is limiting automated "
-    "visits (bot protection). Wait a few hours before retrying"
+    "visits (bot protection). Your next search asks it again"
 )
 BOT_CHECK = (
     f"{BLOCKED_PREFIX}: the site asked to verify a human (a bot check), so the posting was not "
@@ -148,6 +149,28 @@ def pause(seconds: float) -> None:
         _check_stopped()
         time.sleep(min(0.5, left))
     _check_stopped()
+
+
+def search_every_word(
+    terms: list[str], search: Callable[[str], tuple[list[JobPosting], bool]]
+) -> Iterator[JobPosting]:
+    """Postings for planned titles on a board that needs every word of a search to match, where
+    "Principal Scientist Cell Therapy" finds nothing and "Cell Therapy" does (checked live
+    2026-12-08: Adzuna 0 and 5, jobs.ac.uk 2 and 23). Searches the title's field; `search` also
+    says whether there was more than it read. A field that broad ("Process Development") keeps
+    only titles naming it, and the title itself is searched too, without its level."""
+    broad: dict[str, bool] = {}  # fields searched, and whether each had more
+    done: set[str] = set()
+    for term in terms:
+        field = (field_term(term) or "").lower()
+        if field and field not in broad:
+            found, broad[field] = search(field)
+            words = set(tokenize(field))
+            yield from (j for j in found if not broad[field] or words <= set(tokenize(j.title)))
+        plain = without_level(term)
+        if broad.get(field, True) and plain.lower() not in done:
+            done.add(plain.lower())
+            yield from search(plain)[0]
 
 
 def transient(exc: Exception) -> bool:

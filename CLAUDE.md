@@ -394,8 +394,9 @@ Personal job-search tool: public job pages may be read, within reason.
   `sources.base.HttpFetcher` (User-Agent, per-host delay, robots checks); careers-site endpoints
   always pass `check_robots=True`. Sources run `source_workers` (3) at a time and shortlisted
   postings open in one lane per site (`enrich_workers`, 4): parallel across sites only, each
-  host keeps its delay (Workday: one board at a time, one delay for all its data centres, `base.pace_key`; a 429 rests that data
-  centre between searches; with a date window each board is listed once, newest first, not per
+  host keeps its delay (Workday: one board at a time, one delay for all its data centres, `base.pace_key`; a 429 sets that data
+  centre aside while the others are read, its boards are tried once more (`workday_retry_s`) and only a
+  second refusal rests it between searches, 2026-12-08; with a date window each board is listed once, newest first, not per
   term; user's report 2026-12-03). Every planned term is searched (user's decision 2026-12-03), the role
   families with the most past matches first. Open postings one by one only for titles that fit the search (and, on a Workday board
   without a country filter, listed in the searched country: `companies.elsewhere`),
@@ -424,10 +425,12 @@ Personal job-search tool: public job pages may be read, within reason.
   shortlist). LinkedIn ignores robots.txt but is slow (`linkedin_delay_s`), capped
   (`linkedin_max_pages`, `linkedin_max_details`, `linkedin_max_search_requests`,
   `linkedin_remote_search_requests` for the one remote search, in the search country only; all within
-  `linkedin_max_requests`, postings opened by HTTP or Chrome and the automatic follow-up (`linkedin_followup_requests`) included; a card is remote only when it says
-  so, user's decision 2026-12-03) and stops at the first refusal (429/999; `linkedin_max_cooldowns` 0, user's decision 2026-12-03), then rests between
-  searches (`sources/rest.py`, `data/site_rest.json`: LinkedIn and Workday 6 h, 24 h, other sites 2 h, 6 h, 24 h for refusals in a row; a
-  search it answers resets it; user's report 2026-12-02); the
+  `linkedin_max_requests`, postings opened by HTTP or Chrome and the automatic follow-up (`linkedin_followup_requests`) included; its remote filter is
+  trusted for cards in that country, corrected by the advert's text, 2026-12-08); when refused (429/999) it waits once and tries again
+  (`linkedin_max_cooldowns` 1, user's report 2026-12-08), then rests between
+  searches (`sources/rest.py`, `data/site_rest.json`: 2 h, 6 h, 24 h for refusals in a row, LinkedIn at most 6 h, Workday 30 min, 1 h, 3 h; **only what the app starts by itself keeps these rests
+  (`Settings.keep_rests`): a search or recheck the user starts always asks every site, user's report 2026-12-08**; a refused
+  posting rests only LinkedIn's postings, not its search; a search it answers resets it); the
   others stay within their robots.txt.
 - **Headless Chrome (user's decision, 2026-10-07; silent, 2026-10-12):** a shortlisted posting
   still too thin to check its requirements may be opened in headless Chrome. On macOS that is

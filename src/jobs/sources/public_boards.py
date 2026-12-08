@@ -19,7 +19,8 @@ pages and postings opened, by HTTP or Chrome, share one allowance of `linkedin_m
 per search (user's decision 2026-12-03: never being blocked comes before breadth).
 When LinkedIn asks to slow down (HTTP 429/999) it waits (Retry-After, else
 `linkedin_cooldown_s`) and resumes, at most `linkedin_max_cooldowns` times; a refusal that
-stands rests LinkedIn between searches (`sources.rest`). The others are read
+stands rests LinkedIn between searches (`sources.rest`): a refused search page rests all of it,
+a refused posting only its postings, so the next search still lists its jobs. The others are read
 within their robots.txt; Totaljobs disallows paging a radius search, so only page 1 is read.
 
 UNVERIFIED: LinkedIn's markup and its `f_WT` / `f_TPR` filters are mapped from its public pages
@@ -41,11 +42,11 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 from src.core.config import Settings, get_settings
 from src.cv.models import WorkArrangement
+from src.jobs.countries import remote_country_ok
 from src.jobs.models import JobPosting, SearchQuery
 from src.jobs.sources.base import (
     BLOCKED_PREFIX,
     HttpFetcher,
-    SiteUnavailable,
     SourceError,
     extract_jsonld_jobs,
     html_to_text,
@@ -53,11 +54,12 @@ from src.jobs.sources.base import (
     parse_date,
     pause,
     posting_from_jsonld,
+    search_every_word,
     slow_down_status,
     transient,
 )
 from src.jobs.sources.job_boards import uk_only
-from src.jobs.sources.rest import answered, clock, rest, resting
+from src.jobs.sources.rest import POSTINGS, answered, on_hold, rest, resting
 
 LINKEDIN_SEARCH = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
 LINKEDIN_POSTING = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{id}"
@@ -76,6 +78,22 @@ JOBS_AC_UK = "https://www.jobs.ac.uk"
 NHS_SEARCH = "https://www.jobs.nhs.uk/api/v1/search_xml"
 LINKEDIN_PAGE = 10  # cards per LinkedIn page
 LINKEDIN = "linkedin"  # its key in `sources.rest`
+# Postings rest on their own: on 2026-12-08 LinkedIn answered all 10 search pages, then refused
+# the first posting opened three minutes later.
+LINKEDIN_POSTINGS = f"{LINKEDIN}:{POSTINGS}"
+# A posting under LinkedIn's remote filter whose text says otherwise. Not a bare "hybrid":
+# biology adverts use the word for cells and assays.
+_NOT_REMOTE = re.compile(
+    r"\bhybrid[- ](?:work\w*|role|position|model|policy|schedule|pattern|basis)\b"
+    r"|\b(?:role|position|job) is (?:a )?hybrid\b|\bdays? (?:a|per) week (?:in|at) (?:the|our) ",
+    re.IGNORECASE,
+)
+_ONSITE = re.compile(
+    r"\b(?:fully|100%) on-?site\b"
+    r"|\b(?:role|position|job) is (?:fully )?(?:on-?site|office[- ]based)"
+    r"|\bnot (?:a )?remote\b",
+    re.IGNORECASE,
+)
 LINKEDIN_WORKPLACE: dict[WorkArrangement, str] = {"onsite": "1", "remote": "2", "hybrid": "3"}
 _NOT_A_SALARY = {"", "competitive", "unspecified", "negotiable", "not specified"}
 
@@ -130,14 +148,8 @@ class LinkedInSource:
     def fetch(self, query: SearchQuery) -> list[JobPosting]:
         self.errors, self._details, self._searches, self._refused = {}, 0, 0, False
         self._cooldowns, self._throttled = 0, False
-        why = resting(self.settings, LINKEDIN)
-        if why:  # asking again while refused only prolongs it (`sources.rest`)
-            self._refused = True
-            raise SiteUnavailable(
-                f"{BLOCKED_PREFIX}: LinkedIn limits automated visits and refused this computer, "
-                f"so it is {why}. It rejoins by itself; retry after that. LinkedIn alert emails "
-                "still come through Gmail"
-            )
+        if resting(self.settings, LINKEDIN):  # refused lately: ask, but take no for an answer
+            self._cooldowns = self.settings.linkedin_max_cooldowns
         self._search_cap = min(
             self.settings.linkedin_max_search_requests, self.settings.linkedin_max_requests
         )
@@ -149,13 +161,25 @@ class LinkedInSource:
         modes: list[WorkArrangement | None] = (
             list(query.work_arrangements) if 0 < len(query.work_arrangements) < 3 else [None]
         )
-        for term in query.search_terms():
-            for place in _search_places(query):
-                for mode in modes:
-                    if self._refused:
-                        break
-                    for job in self._search(term, place, mode, query, pages):
-                        jobs.setdefault(job.id, job)
+        searches = [
+            (term, place, mode)
+            for term in query.search_terms()
+            for place in _search_places(query)
+            for mode in modes
+        ]
+        # Every search's first page before any second one: the few pages LinkedIn allows then
+        # cover as many titles as they can (2026-12-08).
+        for page in range(pages):
+            more = []
+            for term, place, mode in searches:
+                if self._refused or self._searches >= self._search_cap:
+                    break  # keep LinkedIn's patience for opening the shortlisted postings
+                cards = self._search(term, place, mode, query, page)
+                for job in cards:
+                    jobs.setdefault(job.id, job)
+                if len(cards) >= LINKEDIN_PAGE:
+                    more.append((term, place, mode))
+            searches = more
         self._note_answer()
         if self._refused and not jobs:
             raise SourceError(self.errors.get("search", "LinkedIn refused the search"))
@@ -165,11 +189,12 @@ class LinkedInSource:
         """Rest LinkedIn after a refusal that stood, saying so plainly; a search it answered
         clears the record. A search the user stopped is neither."""
         if self._throttled:
-            until = rest(self.settings, LINKEDIN, "too many requests")
+            rest(self.settings, LINKEDIN, "too many requests")
             self.errors["search"] = (
                 f"{BLOCKED_PREFIX}: LinkedIn began refusing this computer's searches (too many "
-                f"requests: it limits automated visits as bot protection). The app leaves it "
-                f"alone until {clock(until)}, then it rejoins by itself; retry after that"
+                "requests: it limits automated visits as bot protection). Jobs found before that "
+                "are kept, LinkedIn alert emails still come through Gmail, and your next search "
+                "asks it again"
             )
         elif not self._refused:
             answered(self.settings, LINKEDIN)
@@ -179,8 +204,7 @@ class LinkedInSource:
         remote filter (`SearchQuery.remote_pass`; user's decision 2026-12-03: the search
         country only, never a region or worldwide). Run after `fetch`, it keeps that search's
         waits and refusals and adds only `linkedin_remote_search_requests` pages, the first
-        terms first, within `linkedin_max_requests`. A card counts as remote only when its own
-        text says so (`_search`)."""
+        terms first, within `linkedin_max_requests`."""
         self._search_cap = min(
             self._searches + self.settings.linkedin_remote_search_requests,
             self.settings.linkedin_max_requests,
@@ -190,7 +214,7 @@ class LinkedInSource:
         for term in query.search_terms():
             if self._refused or self._searches >= self._search_cap:
                 break
-            for job in self._search(term, place, "remote", query, 1):
+            for job in self._search(term, place, "remote", query, 0):
                 jobs.setdefault(job.id, job)
         self._note_answer()
         return list(jobs.values())
@@ -201,8 +225,9 @@ class LinkedInSource:
         place: str,
         mode: WorkArrangement | None,
         query: SearchQuery,
-        pages: int,
+        page: int,
     ) -> list[JobPosting]:
+        """One result page's cards (`page` from 0); none when LinkedIn refuses it."""
         params: dict[str, Any] = {"keywords": term, "location": place}
         if query.locations and query.distance_miles is not None:
             params["distance"] = query.distance_miles
@@ -210,30 +235,28 @@ class LinkedInSource:
             params["f_TPR"] = f"r{query.posted_within_days * 86400}"
         if mode is not None:
             params["f_WT"] = LINKEDIN_WORKPLACE[mode]
-        found: list[JobPosting] = []
-        for page in range(pages):
-            if self._searches >= self._search_cap:
-                break  # keep LinkedIn's patience for opening the shortlisted postings
-            self._searches += 1
-            try:
-                body = self._get(LINKEDIN_SEARCH, params={**params, "start": page * 10})
-            except SourceError as exc:  # still refused after the waits: stop here
-                self.errors["search"] = f"LinkedIn stopped answering: {exc}"
-                self._refused = True
-                self._throttled = self._throttled or slow_down_status(exc) is not None
-                break
-            cards = parse_linkedin_cards(body)
-            for job in cards:
-                job.within_search_area = bool(query.locations or query.country)
-                # LinkedIn's remote filter lets onsite jobs through (user's report 2026-12-03:
-                # onsite posts in Singapore and Boston came back as remote), so a card is
-                # remote only when its own text says so (user's decision 2026-12-03).
-                if mode is not None and mode != "remote":
-                    job.work_arrangement = mode
-            found += cards
-            if len(cards) < LINKEDIN_PAGE:
-                break
-        return found
+        self._searches += 1
+        try:
+            body = self._get(LINKEDIN_SEARCH, params={**params, "start": page * LINKEDIN_PAGE})
+        except SourceError as exc:  # still refused after the waits: stop here
+            self.errors["search"] = f"LinkedIn stopped answering: {exc}"
+            self._refused = True
+            self._throttled = self._throttled or slow_down_status(exc) is not None
+            return []
+        cards = parse_linkedin_cards(body)
+        for job in cards:
+            job.within_search_area = bool(query.locations or query.country)
+            # The filter is LinkedIn's own workplace label, which logged-out cards leave out:
+            # asking for the word "remote" on the card kept none of them (2026-12-08). It is
+            # trusted inside the search country only (user's report 2026-12-03: a worldwide
+            # one returned onsite jobs in Singapore and Boston), and the full text corrects
+            # it (`linkedin_details`).
+            if mode is not None and (
+                mode != "remote"
+                or remote_country_ok(job.location, [query.country or "United Kingdom"])
+            ):
+                job.work_arrangement = mode
+        return cards
 
     def enrich(self, job: JobPosting) -> JobPosting:
         """The full posting, for at most `linkedin_max_details` shortlisted jobs per search,
@@ -245,19 +268,20 @@ class LinkedInSource:
         except SourceError as exc:
             if slow_down_status(exc) is not None:
                 self._refused = True  # still refused after the waits
-                rest(self.settings, LINKEDIN, "too many requests")
+                rest(self.settings, LINKEDIN_POSTINGS, "too many requests")
             elif str(exc) == "stopped":
                 self._refused = True
             raise
+        answered(self.settings, LINKEDIN_POSTINGS)
         return job.model_copy(update=linkedin_details(body, job))
 
     def spend_request(self) -> bool:
         """Take one request from the search's LinkedIn allowance (`linkedin_max_requests`, search
-        pages included); False when it is used up, LinkedIn refused, or it is resting. Chrome
+        pages included); False when it is used up, LinkedIn refused, or it is on hold. Chrome
         asks here before opening a LinkedIn posting: the same computer, the same patience."""
         if self._refused:
             return False
-        if resting(self.settings, LINKEDIN):
+        if on_hold(self.settings, LINKEDIN) or on_hold(self.settings, LINKEDIN_POSTINGS):
             self._refused = True
             return False
         kept = self.settings.linkedin_followup_requests
@@ -330,6 +354,14 @@ def linkedin_details(page: str, job: JobPosting) -> dict[str, Any]:
         update["company"] = company or "?"
     if job.work_arrangement == "onsite":  # untagged search: the full text says more
         update["work_arrangement"] = infer_arrangement(job.location, text[:1500])
+    elif (
+        job.work_arrangement == "remote" and infer_arrangement(job.title, job.location) == "onsite"
+    ):
+        # remote by LinkedIn's filter alone: the advert's own words decide
+        if _NOT_REMOTE.search(text):
+            update["work_arrangement"] = "hybrid"
+        elif _ONSITE.search(text):
+            update["work_arrangement"] = "onsite"
     if apply := linkedin_apply_url(page):
         update["apply_url"] = apply
     return update
@@ -398,7 +430,7 @@ class TotaljobsSource:
                 f"{len(searches) - answered} of {len(searches)} searches skipped "
                 f"(Totaljobs did not answer): {failed[-1]}"
             )
-        return list(jobs.values())[: query.limit]
+        return query.within_limit(list(jobs.values()))
 
     def _page(self, term: str, place: str | None, query: SearchQuery) -> str:
         """One search's results page, tried again once after a timeout or server error: at
@@ -512,7 +544,10 @@ class JobsAcUkSource:
         jobs: dict[str, JobPosting] = {}
         today = date.today()
         first = True
-        for term in query.search_terms():
+
+        def search(term: str) -> tuple[list[JobPosting], bool]:
+            nonlocal first
+            found: list[JobPosting] = []
             for page in range(self.max_pages):
                 params = {
                     "keywords": term,
@@ -527,11 +562,14 @@ class JobsAcUkSource:
                         "notice: its layout has probably changed (parse_jobs_ac_uk)"
                     )
                 first = False
-                for job in cards:
-                    jobs.setdefault(job.id, job)
+                found += cards
                 if len(cards) < self.page_size:
-                    break
-        return list(jobs.values())[: query.limit]
+                    return found, False
+            return found, True
+
+        for job in search_every_word(query.search_terms(), search):
+            jobs.setdefault(job.id, job)
+        return query.within_limit(list(jobs.values()))
 
     def enrich(self, job: JobPosting) -> JobPosting:
         """Full text and dates from the posting page's JSON-LD."""
@@ -636,7 +674,7 @@ class NHSJobsSource:
                         jobs.setdefault(job.id, job)
                     if page >= pages:
                         break
-        return list(jobs.values())[: query.limit]
+        return query.within_limit(list(jobs.values()))
 
     def enrich(self, job: JobPosting) -> JobPosting:
         """Job overview and description sections from the advert page."""

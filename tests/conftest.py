@@ -46,6 +46,7 @@ def settings(tmp_path: Path) -> Settings:
         request_delay_s=0,
         linkedin_delay_s=0,
         linkedin_cooldown_s=0,
+        workday_retry_s=0,
         browser_delay_s=0,
         learn_employers=0,  # never in the background during tests
         data_dir=tmp_path,

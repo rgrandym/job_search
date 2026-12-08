@@ -1109,3 +1109,58 @@ def test_search_terms_are_capped_with_the_families_that_found_matches_first() ->
         ("Head of R&D", "progression"), ("Senior Scientist", "core"),
         ("Application Scientist", "adjacent"), ("Group Leader", "core"),
     ]  # fmt: skip
+
+
+def test_boards_needing_every_word_are_searched_by_field() -> None:
+    """2026-12-08: Adzuna found nothing for "Principal Scientist Cell Therapy" and 5 jobs for
+    "cell therapy"; a person searches the field. A field too broad keeps titles naming it."""
+    from src.jobs.sources.base import search_every_word
+
+    def job(title: str) -> JobPosting:
+        return JobPosting(id=title, title=title, company="Acme")
+
+    board = {
+        "cell therapy": ([job("Bioprocess Consultant")], False),
+        "process development": ([job("Process Development Lead"), job("Chef")], True),
+        "Scientist Process Development": ([job("CMC Scientist")], False),
+        "Field Application Scientist": ([job("FAS")], False),
+    }
+    asked: list[str] = []
+
+    def search(term: str) -> tuple[list[JobPosting], bool]:
+        asked.append(term)
+        return board[term]
+
+    titles = [
+        "Principal Scientist Cell Therapy",
+        "Associate Director Cell Therapy",  # the same field: not asked twice
+        "Principal Scientist Process Development",
+        "Field Application Scientist",
+    ]
+    found = [j.title for j in search_every_word(titles, search)]
+    assert asked == list(board)
+    assert found == ["Bioprocess Consultant", "Process Development Lead", "CMC Scientist", "FAS"]
+
+
+def test_old_postings_never_push_out_recent_ones() -> None:
+    """2026-12-08: boards were cut at `limit` before the date window was applied."""
+    old = [
+        JobPosting(id=f"o{i}", title="x", company="A", posted_at=date(2020, 1, 1)) for i in range(5)
+    ]
+    new = JobPosting(id="new", title="x", company="A", posted_at=date.today())
+    assert SearchQuery(limit=2, posted_within_days=3).within_limit([*old, new]) == [new]
+    assert len(SearchQuery(limit=2).within_limit([*old, new])) == 2
+
+
+def test_reed_reads_a_full_page_when_there_is_a_date_window(settings: Settings) -> None:
+    keyed = settings.model_copy(update={"reed_api_key": SecretStr("k")})
+    takes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        takes.append(request.url.params["resultsToTake"])
+        return httpx.Response(200, json={"results": [], "totalResults": 0})
+
+    http = HttpFetcher(keyed, httpx.Client(transport=httpx.MockTransport(handler)))
+    titles = [f"title {i}" for i in range(20)]
+    ReedSource(http, keyed).fetch(SearchQuery(titles=titles, posted_within_days=3))
+    assert set(takes) == {"100"} and len(takes) == 20

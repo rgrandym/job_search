@@ -120,6 +120,13 @@ class SearchQuery(BaseModel):
         per_search = max(MIN_PER_SEARCH, math.ceil(self.limit / searches))
         return per_search, max(self.limit, per_search * searches)
 
+    def within_limit(self, jobs: list[JobPosting], cap: int | None = None) -> list[JobPosting]:
+        """What a source returns: with a date window every recent posting, else the first `cap`
+        (`limit`). Cutting first let old postings push out new ones (found 2026-12-08)."""
+        if self.posted_within_days is None:
+            return jobs[: self.limit if cap is None else cap]
+        return [j for j in jobs if self.is_recent(j)]
+
     def search_terms(self) -> list[str]:
         """One query string per title (plus keywords), for sources with keyword search."""
         extra = " ".join(self.keywords)

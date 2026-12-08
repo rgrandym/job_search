@@ -32,6 +32,7 @@ from src.jobs.sources.companies import (
     workday_location_facets,
 )
 from src.jobs.sources.directories import BIOPHARMGUY_UK, parse_biopharmguy
+from src.jobs.sources.rest import resting
 from src.services import company_discovery as cd
 from src.services.company_discovery import DiscoveryRecord, discover_companies, merge_boards
 from tests.conftest import ENSURE_COMPANY_BOARDS, EXAMPLES
@@ -973,8 +974,8 @@ def test_workday_lists_the_newest_postings_once_for_a_date_window(settings: Sett
 
 def test_workday_refusal_keeps_what_was_read_and_rests_its_data_centre(settings: Settings) -> None:
     """User's report 2026-12-03: GSK, Pfizer, Thermo Fisher and IQVIA refused together. A "too
-    many requests" keeps the postings already read, asks that board nothing more, and rests
-    every board on the same Workday servers until later."""
+    many requests" keeps the postings already read, asks that board nothing more, and sets
+    every board on the same Workday servers aside until later."""
     listing = {
         "total": 3,
         "jobPostings": [
@@ -1005,7 +1006,7 @@ def test_workday_refusal_keeps_what_was_read_and_rests_its_data_centre(settings:
     other = CompanyBoard(name="Other", ats="workday", url="https://other.wd3.myworkdayjobs.com/X")
     with pytest.raises(SourceError, match="blocked"):
         source.fetch_board(other, query)
-    assert len(seen) == asked  # same data centre: nothing asked while it rests
+    assert len(seen) == asked  # same data centre: nothing asked for now
 
 
 def test_workday_sites_share_one_pace_robots_included(
@@ -1040,7 +1041,37 @@ def test_workday_boards_waiting_their_turn_are_not_asked_after_a_refusal(
     ]
     source = CompanyCareersSource(boards, http, settings)
     assert source.fetch(SearchQuery(titles=["Scientist"], posted_within_days=3)) == []
-    assert len(posts) == 1 and len(source.errors) == 4
+    # one refusal, one more try after the others: then those servers rest between searches
+    assert len(posts) == 2 and len(source.errors) == 4
+    assert resting(settings, "workday:wd5")
+
+
+def test_workday_boards_set_aside_by_a_brief_refusal_are_read_on_the_second_try(
+    settings: Settings,
+) -> None:
+    """2026-12-08: 5 refusals kept 30 more employers out of the search, unasked, for a day."""
+    refusals = iter([True])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="")
+        if next(refusals, False):
+            return httpx.Response(429)
+        if request.method == "POST":
+            post = {"title": "Scientist", "externalPath": "/job/R1", "postedOn": "Posted Today"}
+            return httpx.Response(200, json={"total": 1, "jobPostings": [post]})
+        info = {"id": request.url.host, "title": "Scientist", "jobReqId": request.url.host}
+        return httpx.Response(200, json={"jobPostingInfo": info})
+
+    http = HttpFetcher(settings, httpx.Client(transport=httpx.MockTransport(handler)))
+    boards = [
+        CompanyBoard(name=n, ats="workday", url=f"https://{n}.wd5.myworkdayjobs.com/Careers")
+        for n in ("a", "b", "c")
+    ]
+    source = CompanyCareersSource(boards, http, settings)
+    found = source.fetch(SearchQuery(titles=["Scientist"], posted_within_days=3))
+    assert sorted(j.company for j in found) == ["a", "b", "c"]
+    assert source.errors == {} and not resting(settings, "workday:wd5")
 
 
 def test_other_sites_are_paced_on_their_own() -> None:

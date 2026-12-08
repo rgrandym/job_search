@@ -72,7 +72,7 @@ from src.jobs.sources.base import (
     site_unavailable,
 )
 from src.jobs.sources.browser import BrowserFetcher
-from src.jobs.sources.companies import EmployerFeedReader
+from src.jobs.sources.companies import ASKED_TO_WAIT, EmployerFeedReader
 from src.jobs.sources.gmail_alerts import GmailAlertSource, GmailAuth
 from src.jobs.sources.pages import PostingPages
 from src.jobs.sources.public_boards import LinkedInSource
@@ -580,6 +580,7 @@ async def _read_postings(
             if automatic
             else ws.settings.linkedin_max_requests,
             "linkedin_followup_requests": 0,  # nothing follows a recheck
+            "keep_rests": automatic,
         }
     )
     read = await _until_stopped(
@@ -730,9 +731,10 @@ def _learn_employers(ws: Workspace, report: MatchReport) -> None:
     if ws.settings.learn_employers <= 0:
         return
     jobs = [r.job for r in [*report.matches, *report.to_check]]
+    quiet = ws.settings.model_copy(update={"keep_rests": True})
     if company_discovery.queue_employers(ws.settings, jobs) or jobs:
         threading.Thread(
-            target=_quietly, args=(company_discovery.learn_employers, ws.settings), daemon=True
+            target=_quietly, args=(company_discovery.learn_employers, quiet), daemon=True
         ).start()
 
 
@@ -1629,17 +1631,17 @@ def _partial_detail(name: str, errors: dict[str, str]) -> str | None:
     if blocked and name == "company":
         # A board skipped because its servers rest was never asked (user's report 2026-12-03:
         # "blocked by Abbott, Agilent ..." read as if each had refused).
-        held = [(where, why) for where, why in blocked if " resting until " in why]
+        held = [(where, why) for where, why in blocked if ASKED_TO_WAIT in why]
         refused = sorted({where for where, why in blocked if (where, why) not in held})
         if refused:
             notes.append(
                 f"{BLOCKED_PREFIX} by {', '.join(refused)}: their careers sites limit automated "
-                "visits (too many requests), so their postings were skipped this time; the "
-                "app leaves those sites alone for a while"
+                "visits (too many requests), so their postings were skipped this time; your "
+                "next search asks them again"
             )
         if held:
             notes.append(
-                f"on hold, not asked: {', '.join(sorted({w for w, _ in held}))} "
+                f"not asked this time: {', '.join(sorted({w for w, _ in held}))} "
                 f"({_unprefixed(held[0][1])})"
             )
     elif blocked:
@@ -1707,7 +1709,8 @@ def _enrich(
     if linkedin is None:
         linkedin = LinkedInSource(settings=settings)
     chrome = BrowserFetcher(settings)
-    feeds = EmployerFeedReader(settings=settings)
+    # A shortcut: it never asks servers that just refused the search.
+    feeds = EmployerFeedReader(settings=settings.model_copy(update={"keep_rests": True}))
     readers = [PostingPages(settings=settings), *([chrome] if chrome.available else [])]
     on_linkedin: list[Any] = [PostingPages(settings=settings)]
     if chrome.available:

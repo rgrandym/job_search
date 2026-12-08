@@ -89,11 +89,7 @@ def test_linkedin_search_tags_workplace_pages_and_stops_on_refusal(settings: Set
         start = int(params["start"])
         mode = int(params.get("f_WT", "0"))
         count = 10 if start == 0 else 3
-        # LinkedIn's remote filter lets onsite jobs through: only some cards say remote
-        said = {i: " (Remote)" if mode == 2 and i % 2 else "" for i in range(count)}
-        cards = "".join(
-            _card(mode * 1000 + start + i, f"Scientist {i}{said[i]}") for i in range(count)
-        )
+        cards = "".join(_card(mode * 1000 + start + i, f"Scientist {i}") for i in range(count))
         return httpx.Response(200, text=cards)
 
     source = LinkedInSource(HttpFetcher(settings, _client(handler)), settings)
@@ -110,8 +106,7 @@ def test_linkedin_search_tags_workplace_pages_and_stops_on_refusal(settings: Set
     assert first["distance"] == "25" and first["f_TPR"] == f"r{30 * 86400}"
     remote = [j for j in jobs if j.work_arrangement == "remote"]
     hybrid = [j for j in jobs if j.work_arrangement == "hybrid"]
-    assert len(remote) == 6  # only the cards that say remote (user's decision 2026-12-03)
-    assert len([j for j in jobs if j.work_arrangement == "onsite"]) == 7
+    assert len(remote) == 13  # LinkedIn's own label, in the search country (2026-12-08)
     assert len(hybrid) == 10  # refused on page 2: what was found is kept
     assert all(j.within_search_area for j in jobs)
     assert "search" in source.errors
@@ -128,20 +123,23 @@ def test_linkedin_search_pages_are_capped_to_leave_room_for_postings(settings: S
     capped = settings.model_copy(update={"linkedin_max_search_requests": 4})
     source = LinkedInSource(HttpFetcher(capped, _client(handler)), capped)
     source.fetch(SearchQuery(titles=["Chemist", "Biologist", "Physicist"]))
-    assert len(pages) == 4 and "search" not in source.errors  # a budget, not a refusal
+    assert "search" not in source.errors  # a budget, not a refusal
+    # every title's first page before any second page (2026-12-08)
+    assert pages == ["Chemist", "Biologist", "Physicist", "Chemist"]
 
 
 def test_linkedin_runs_one_remote_search_in_the_search_country(settings: Settings) -> None:
     """User's decision 2026-12-03: the remote search asks for the search country only, never a
     region or worldwide (that returned onsite jobs abroad and got the search blocked), one page
-    per term within `linkedin_remote_search_requests`, and keeps only cards that say remote."""
+    per term within `linkedin_remote_search_requests`. Its filter is LinkedIn's workplace label
+    (logged-out cards do not print it), trusted for cards in that country only."""
     asked: list[tuple[str, str, str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         params = request.url.params
         asked.append((params["keywords"], params["location"], params.get("f_WT")))
         start = int(params["start"])
-        cards = [_card(start + 1, "Scientist (Remote)", where="United Kingdom")]
+        cards = [_card(start + 1, "Chemist", where="United Kingdom")]
         cards += [_card(start + i, "Scientist", where="Singapore, Singapore") for i in (2, 3)]
         return httpx.Response(200, text="".join(cards))
 
@@ -161,9 +159,58 @@ def test_linkedin_runs_one_remote_search_in_the_search_country(settings: Setting
     assert remote is not None
     found = source.fetch_remote(remote)
     assert asked[-2:] == [("Chemist", "United Kingdom", "2"), ("Biologist", "United Kingdom", "2")]
-    assert {j.work_arrangement for j in found if "Remote" in j.title} == {"remote"}
-    assert {j.work_arrangement for j in found if "Remote" not in j.title} == {"onsite"}
+    assert {j.work_arrangement for j in found if j.title == "Chemist"} == {"remote"}
+    assert {j.work_arrangement for j in found if j.title == "Scientist"} == {"onsite"}
     assert "search" not in source.errors
+
+
+@pytest.mark.parametrize(
+    ("text", "arrangement"),
+    [
+        ("Work from anywhere in the UK on hybrid cell assays.", "remote"),
+        ("This is a hybrid role: 3 days a week in the office.", "hybrid"),
+        ("The role is fully on-site at our Oxford labs.", "onsite"),
+    ],
+)
+def test_the_advert_corrects_linkedins_remote_label(text: str, arrangement: str) -> None:
+    from src.jobs.sources.public_boards import linkedin_details
+
+    job = JobPosting(id="linkedin:1", title="Chemist", company="Acme", work_arrangement="remote")
+    page = f'<div class="show-more-less-html__markup">{text}</div>'
+    update = linkedin_details(page, job)
+    assert job.model_copy(update=update).work_arrangement == arrangement
+
+
+def test_a_refused_posting_rests_postings_only(settings: Settings) -> None:
+    """2026-12-08: LinkedIn answered every search page, then refused the first posting. One
+    wait, one more try; then only its postings rest: the automatic follow-up leaves them alone,
+    the user's next search lists jobs and asks for them again."""
+    from src.jobs.sources import rest
+
+    refusing = True
+    opened: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "jobPosting/" not in request.url.path:
+            return httpx.Response(200, text=_card(1, "Chemist"))
+        opened.append(request.url.path)
+        return httpx.Response(429 if refusing else 200, text="")
+
+    source = LinkedInSource(HttpFetcher(settings, _client(handler)), settings)
+    [job] = source.fetch(SearchQuery(titles=["Chemist"]))
+    with pytest.raises(SourceError):
+        source.enrich(job)
+    assert len(opened) == 2
+    assert source.enrich(job) is job and len(opened) == 2  # left alone for this search
+    assert rest.resting(settings, "linkedin:postings") and not rest.resting(settings, "linkedin")
+    quiet = settings.model_copy(update={"keep_rests": True})
+    follow_up = LinkedInSource(HttpFetcher(quiet, _client(handler)), quiet)
+    assert follow_up.enrich(job) is job and len(opened) == 2
+    refusing = False
+    later = LinkedInSource(HttpFetcher(settings, _client(handler)), settings)
+    assert later.fetch(SearchQuery(titles=["Chemist"]))
+    later.enrich(job)
+    assert len(opened) == 3 and not rest.resting(settings, "linkedin:postings")
 
 
 def test_linkedin_search_pages_and_postings_share_one_allowance(settings: Settings) -> None:
@@ -212,8 +259,8 @@ def test_linkedin_waits_when_asked_to_slow_down_then_resumes(
     assert waits == [7.0, settings.linkedin_cooldown_s]  # Retry-After honoured, then default
 
 
-def test_linkedin_stops_at_its_first_refusal_by_default(settings: Settings) -> None:
-    """User's decision 2026-12-03: every request retried while refused prolonged the block."""
+def test_linkedin_waits_once_then_stops_by_default(settings: Settings) -> None:
+    """One wait, one more try (2026-12-08); a refusal that stands ends LinkedIn's search."""
     asked: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -223,7 +270,7 @@ def test_linkedin_stops_at_its_first_refusal_by_default(settings: Settings) -> N
     source = LinkedInSource(HttpFetcher(settings, _client(handler)), settings)
     with pytest.raises(SourceError):
         source.fetch(SearchQuery(titles=["Chemist", "Biologist"]))
-    assert len(asked) == 1
+    assert len(asked) == 2
 
 
 def test_linkedin_first_refusal_fails_the_source(settings: Settings) -> None:
@@ -924,11 +971,11 @@ def test_a_posting_that_mentions_downtime_is_still_read(settings: Settings) -> N
 def test_a_refused_linkedin_rests_between_searches_and_rests_longer_in_a_row(
     settings: Settings,
 ) -> None:
-    """User's report 2026-12-02: back-to-back searches met a refusal at the first request and
-    waited out every cooldown. A refusal that stands rests LinkedIn; the next search skips it
-    without a request, as a site that is down (not a broken source)."""
+    """User's reports 2026-12-02 and 2026-12-08: back-to-back searches waited out every
+    cooldown; then holds of hours kept LinkedIn out of searches. The next search asks once,
+    without waiting; what the app starts by itself does not ask."""
     from src.jobs.sources import rest
-    from src.jobs.sources.base import SiteUnavailable, site_unavailable
+    from src.jobs.sources.base import site_unavailable
 
     asked: list[str] = []
 
@@ -942,12 +989,15 @@ def test_a_refused_linkedin_rests_between_searches_and_rests_longer_in_a_row(
     first = len(asked)
     assert first and rest.resting(settings, "linkedin")
 
-    with pytest.raises(SiteUnavailable) as skipped:
-        source.fetch(SearchQuery(titles=["Chemist"]))
-    assert len(asked) == first  # not asked again while resting
-    assert site_unavailable(str(skipped.value)) and "rejoins by itself" in str(skipped.value)
+    with pytest.raises(SourceError) as refused:
+        source.fetch(SearchQuery(titles=["Chemist", "Biologist"]))
+    assert len(asked) == first + 1
+    assert site_unavailable(str(refused.value)) and "next search asks" in str(refused.value)
     job = JobPosting(id="linkedin:1", title="Chemist", company="Acme")
-    assert source.enrich(job) is job  # its postings wait too
+    assert source.enrich(job) is job  # this search leaves its postings too
+    quiet = settings.model_copy(update={"keep_rests": True})
+    follow_up = LinkedInSource(HttpFetcher(quiet, _client(refuse)), quiet)
+    assert follow_up.enrich(job) is job and len(asked) == first + 1
 
     now = 1_000_000.0
     steps = [rest.rest(settings, "x", "429", now + i * 30 * 3600) for i in range(4)]
@@ -955,9 +1005,20 @@ def test_a_refused_linkedin_rests_between_searches_and_rests_longer_in_a_row(
     assert gaps == [2 * 3600, 6 * 3600, 24 * 3600, 24 * 3600]  # longer each refusal in a row
     rest.answered(settings, "x")
     assert rest.rest(settings, "x", "429", now) - now == 2 * 3600  # an answer resets it
-    # LinkedIn and Workday remember a computer longer (user's report 2026-12-03)
-    assert rest.rest_steps("linkedin") == rest.rest_steps("workday:wd5") == (6 * 3600, 24 * 3600)
-    assert rest.rest_steps("linkedin:chrome") == rest.rest_steps("linkedin")
+    assert rest.rest_steps("linkedin:postings") == rest.rest_steps("linkedin") == (7200, 6 * 3600)
+    assert rest.rest_steps("workday:wd5") == (1800, 3600, 3 * 3600)  # its refusals are brief
+
+
+def test_a_rest_saved_under_longer_steps_is_shortened(settings: Settings) -> None:
+    """Workday rests of 24 h saved before 2026-12-08 end when today's steps say."""
+    import json
+
+    from src.jobs.sources import rest
+
+    entry = {"until": 1000 + 24 * 3600, "strikes": 2, "at": 1000, "reason": "too many requests"}
+    (settings.data_dir / rest.FILE).write_text(json.dumps({"workday:wd5": entry}))
+    assert rest.resting(settings, "workday:wd5", now=1000 + 3599)
+    assert rest.resting(settings, "workday:wd5", now=1000 + 3601) is None
 
 
 def test_a_linkedin_search_it_answers_clears_the_rest_record(settings: Settings) -> None:
@@ -980,7 +1041,9 @@ def test_source_problems_are_reported_in_plain_words() -> None:
     from src.services.search_service import _source_report
 
     raw_429 = "GET https://x.example/jobs failed: Client error '429 Too Many Requests'"
-    assert is_blocked(plain_reason(raw_429)) and "Wait a few hours" in plain_reason(raw_429)
+    assert is_blocked(plain_reason(raw_429)) and "next search asks it again" in plain_reason(
+        raw_429
+    )
     assert "verify a human" in plain_reason("www.linkedin.com asked to verify a human: paste")
     assert plain_reason("read operation timed out").startswith("the site did not answer")
     assert plain_reason("something odd") == "something odd"
@@ -993,8 +1056,7 @@ def test_source_problems_are_reported_in_plain_words() -> None:
         "reed": raw_429,
         "company:GSK": raw_429,
         "company:Bayer": "GET https://jobs.bayer.com failed: '404 Not Found'",
-        "company:Abbott": "blocked: Workday's wd5 careers sites are resting until Thu 16:36 "
-        "after it refused (too many requests)",
+        "company:Abbott": "blocked: Workday's wd5 careers sites asked us to slow down",
         "enrich linkedin:1": "www.linkedin.com asked to verify a human or sign in",
     }
     names = ["reed", "company", "linkedin_search"]
@@ -1003,7 +1065,7 @@ def test_source_problems_are_reported_in_plain_words() -> None:
     company = report["company"].detail or ""
     assert company.startswith("blocked by GSK:") and "1 other error(s)" in company
     # a board on hold was never asked: it is not named as refusing (user's report 2026-12-03)
-    assert "on hold, not asked: Abbott (Workday's wd5" in company and "Abbott:" not in company
+    assert "not asked this time: Abbott (Workday's wd5" in company and "Abbott:" not in company
     assert "1 posting(s) not opened" in (report["linkedin_search"].detail or "")
 
 

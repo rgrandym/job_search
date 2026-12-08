@@ -437,6 +437,30 @@ def board_terms(roles: Iterable[str], keywords: Iterable[str] = (), limit: int =
     return terms[:limit]
 
 
+_JOB_NOUN = re.compile(
+    r"\b(?:scientist|engineer|manager|director|leader|lead|head of|consultant|specialist|analyst"
+    r"|researcher|fellow|officer)\s+(?=\S)",
+    re.IGNORECASE,
+)
+_LEVEL_WORDS = re.compile(
+    r"^(?:(?:senior|principal|lead|staff|junior|associate|distinguished|chief)\s+)+(?=\S+\s+\S)",
+    re.IGNORECASE,
+)
+
+
+def field_term(term: str) -> str | None:
+    """The field a planned title names after its job noun, as a person would search for it:
+    "Principal Scientist Cell Therapy" -> "Cell Therapy". None when the noun ends the title
+    ("Field Application Scientist") or there is none."""
+    nouns = list(_JOB_NOUN.finditer(term))
+    return term[nouns[-1].end() :].strip() or None if nouns else None
+
+
+def without_level(term: str) -> str:
+    """ "Senior Principal Scientist Genomics" -> "Scientist Genomics"."""
+    return _LEVEL_WORDS.sub("", term)
+
+
 # ------------------------------------------------------------------ posting excerpts
 
 # Headings that start the requirements part of a posting (often past the first screenful).

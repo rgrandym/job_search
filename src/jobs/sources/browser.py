@@ -46,7 +46,7 @@ from src.jobs.sources.base import (
     posting_from_jsonld,
 )
 from src.jobs.sources.public_boards import linkedin_details
-from src.jobs.sources.rest import rest, resting, site_of
+from src.jobs.sources.rest import POSTINGS, rest, resting, site_of
 
 # Elsewhere a headless Chrome has no Dock to show in; on macOS only a headless shell is used.
 CHROME_PATHS = ("/usr/bin/google-chrome", "/usr/bin/chromium")
@@ -167,7 +167,9 @@ class BrowserFetcher:
             raise SourceError(f"{host} asked to verify a human earlier: paste the description")
         # The site itself resting (it refused this computer) rests Chrome there too: the same
         # address, so asking from Chrome only prolongs the refusal.
-        why = resting(self.settings, _browser_key(host)) or resting(self.settings, site_of(host))
+        site = site_of(host)
+        keys = (_browser_key(host), site, f"{site}:{POSTINGS}")
+        why = next((w for key in keys if (w := resting(self.settings, key))), None)
         if why:  # its challenge last time stands for a while (`sources.rest`)
             raise SourceError(f"Chrome on {host} is {why}: paste the description")
         if not any(h in host for h in NO_ROBOTS_HOSTS) and not self.http.allowed(url):
