@@ -72,7 +72,12 @@ from src.jobs.sources.base import (
     site_unavailable,
 )
 from src.jobs.sources.browser import BrowserFetcher
-from src.jobs.sources.companies import ASKED_TO_WAIT, EmployerFeedReader
+from src.jobs.sources.companies import (
+    ASKED_TO_WAIT,
+    BOT_CHECKED,
+    CompanyCareersSource,
+    EmployerFeedReader,
+)
 from src.jobs.sources.gmail_alerts import GmailAlertSource, GmailAuth
 from src.jobs.sources.pages import PostingPages
 from src.jobs.sources.public_boards import LinkedInSource
@@ -340,6 +345,8 @@ async def _collect(
     for src in sources:
         if hasattr(src, "open_abroad"):  # company feeds open postings abroad only then
             src.open_abroad = relocate
+        if hasattr(src, "list_only"):  # Workday's postings are opened for the shortlist only
+            src.list_only = True
     counts: dict[str, int] = {}
     jobs, errors = await _capture(
         sources, req.query, query, counts, emit, ws.settings.source_workers
@@ -1614,8 +1621,9 @@ def _unprefixed(why: str) -> str:
     return why[len(BLOCKED_PREFIX) :].lstrip(": ") if is_blocked(why) else why
 
 
-# A source's postings carry its name, or LinkedIn's, before the colon of their id.
-_ID_PREFIX = {"linkedin_search": "linkedin"}
+# A source's postings carry its name, or LinkedIn's, before the colon of their id; the only
+# company postings opened later are Workday's.
+_ID_PREFIX = {"linkedin_search": "linkedin", "company": "workday"}
 
 
 def _partial_detail(name: str, errors: dict[str, str]) -> str | None:
@@ -1633,12 +1641,14 @@ def _partial_detail(name: str, errors: dict[str, str]) -> str | None:
         # "blocked by Abbott, Agilent ..." read as if each had refused).
         held = [(where, why) for where, why in blocked if ASKED_TO_WAIT in why]
         refused = sorted({where for where, why in blocked if (where, why) not in held})
+        checked = any(why == BOT_CHECKED for _, why in blocked)
         if refused:
             notes.append(
-                f"{BLOCKED_PREFIX} by {', '.join(refused)}: their careers sites limit automated "
-                "visits (too many requests), so their postings were skipped this time; your "
-                "next search asks them again"
-            )
+                f"{BLOCKED_PREFIX} by {', '.join(refused)}: their careers sites "
+                + ("answered with a browser check (bot protection)" if checked else
+                   "limit automated visits (too many requests)")
+                + ", so their postings were skipped this time; your next search asks them again"
+            )  # fmt: skip
         if held:
             notes.append(
                 f"not asked this time: {', '.join(sorted({w for w, _ in held}))} "
@@ -1709,8 +1719,13 @@ def _enrich(
     if linkedin is None:
         linkedin = LinkedInSource(settings=settings)
     chrome = BrowserFetcher(settings)
+    # Workday postings were only listed; the search's company reader opens them, so Workday
+    # keeps one pace and one refusal state (2026-12-09). A later recheck builds its own.
+    company: Any = by_name.get("company") or CompanyCareersSource([], settings=settings)
     # A shortcut: it never asks servers that just refused the search.
-    feeds = EmployerFeedReader(settings=settings.model_copy(update={"keep_rests": True}))
+    feeds = EmployerFeedReader(
+        settings=settings.model_copy(update={"keep_rests": True}), source=company
+    )
     readers = [PostingPages(settings=settings), *([chrome] if chrome.available else [])]
     on_linkedin: list[Any] = [PostingPages(settings=settings)]
     if chrome.available:
@@ -1724,6 +1739,9 @@ def _enrich(
         posting's source, its page data and Chrome."""
         if job.id.startswith("linkedin:"):
             return [feeds, linkedin, *on_linkedin]
+        if job.source.startswith("workday:"):
+            # Its own JSON only: its page sits behind the same bot check (2026-12-09).
+            return [company]
         return [feeds, by_name.get(job.source), *readers]
 
     runs = [(contextvars.copy_context(), n, jobs) for n, jobs in lanes.items()]
@@ -1767,6 +1785,8 @@ def _lanes(thin: list[JobPosting]) -> dict[str, list[JobPosting]]:
     lanes: dict[str, list[JobPosting]] = {}
     for job in thin:
         name = "LinkedIn" if job.id.startswith("linkedin:") else job.source
+        if name.startswith("workday:"):
+            name = "Workday"  # one pace for all its employers' sites (`base.pace_key`)
         lanes.setdefault(name, []).append(job)
     others = sorted((n for n in lanes if n != "LinkedIn"), key=lambda n: -len(lanes[n]))
     order = ["LinkedIn"] * ("LinkedIn" in lanes) + others
@@ -1823,6 +1843,7 @@ def _read_one(
 
 READER_NAMES = {
     "employer_feed": "the employer's job feed",
+    "company": "Workday",  # the only company postings opened later
     "linkedin_search": "LinkedIn",
     "posting_pages": "page data",
     "browser": "Chrome",

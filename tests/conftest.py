@@ -109,6 +109,17 @@ def _title_only_postings_are_readable(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _nothing_kept_from_other_tests() -> None:
+    """robots.txt and Workday country filters are kept across searches; each test starts
+    without them, as the app does after a restart."""
+    from src.jobs.sources.base import forget_kept_robots
+    from src.jobs.sources.companies import forget_kept_facets
+
+    forget_kept_robots()
+    forget_kept_facets()
+
+
+@pytest.fixture(autouse=True)
 def _no_chrome(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests never launch the user's Chrome; browser tests pass their own `run`."""
     from src.jobs.sources import browser

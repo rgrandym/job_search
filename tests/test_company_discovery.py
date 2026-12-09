@@ -18,6 +18,7 @@ from src.jobs.sources.base import (
     HttpFetcher,
     SourceError,
     country_names,
+    forget_kept_robots,
     located_in,
     pace_key,
 )
@@ -447,6 +448,7 @@ def test_discovery_falls_back_to_jsonld_and_respects_robots(settings: Settings) 
     board, _ = cd.discover_board(src, cd.DirectoryCompany(name="A", website="https://a.com/"), "d")
     assert board is None  # a single job's page is not a careers list
 
+    forget_kept_robots()  # the site's robots.txt changed since (kept for hours in the app)
     blocked, _ = _http(settings, {"/robots.txt": "User-agent: *\nDisallow: /", "a.com/": jsonld})
     src = CompanyCareersSource([], blocked, settings)
     board, note = cd.discover_board(
@@ -1041,9 +1043,9 @@ def test_workday_boards_waiting_their_turn_are_not_asked_after_a_refusal(
     ]
     source = CompanyCareersSource(boards, http, settings)
     assert source.fetch(SearchQuery(titles=["Scientist"], posted_within_days=3)) == []
-    # one refusal, one more try after the others: then those servers rest between searches
+    # one refusal, one more try after the others: then Workday rests between searches
     assert len(posts) == 2 and len(source.errors) == 4
-    assert resting(settings, "workday:wd5")
+    assert resting(settings, "workday")
 
 
 def test_workday_boards_set_aside_by_a_brief_refusal_are_read_on_the_second_try(
@@ -1071,7 +1073,186 @@ def test_workday_boards_set_aside_by_a_brief_refusal_are_read_on_the_second_try(
     source = CompanyCareersSource(boards, http, settings)
     found = source.fetch(SearchQuery(titles=["Scientist"], posted_within_days=3))
     assert sorted(j.company for j in found) == ["a", "b", "c"]
-    assert source.errors == {} and not resting(settings, "workday:wd5")
+    assert source.errors == {} and not resting(settings, "workday")
+
+
+# 2026-12-09: Cloudflare answered Workday requests with a browser check after a search opened up
+# to 12 postings on each of 62 boards; the second try a minute later met it again.
+
+
+def _workday_refusing(
+    settings: Settings, refuse: Any, posts: list[str] | None = None
+) -> HttpFetcher:
+    """Workday boards that list one "Scientist" posting each and refuse when `refuse(request)`
+    gives a response; `posts` collects the hosts asked for listings."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="")
+        if (refusal := refuse(request)) is not None:
+            return refusal  # type: ignore[no-any-return]
+        if request.method == "POST":
+            if posts is not None:
+                posts.append(request.url.host)
+            post = {"title": "Scientist", "externalPath": "/job/S_R1", "postedOn": "Posted Today"}
+            return httpx.Response(200, json={"total": 1, "jobPostings": [post]})
+        info = {"id": "x", "title": "Scientist", "jobReqId": "R1", "jobDescription": "<p>Full</p>"}
+        return httpx.Response(200, json={"jobPostingInfo": info})
+
+    return HttpFetcher(settings, httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def test_a_search_lists_workday_boards_and_opens_only_what_it_is_given(settings: Settings) -> None:
+    listing = {
+        "total": 2,
+        "jobPostings": [
+            {"title": "Senior Scientist", "externalPath": "/job/UK---Stevenage/Senior_R1324330-1",
+             "locationsText": "UK - Stevenage", "postedOn": "Posted 2 Days Ago",
+             "bulletFields": ["R1324330", "Cytiva"]},
+            {"title": "Scientist", "externalPath": "/job/x/Scientist_4969219-2",
+             "locationsText": "3 Locations", "postedOn": "Posted Today"},
+        ],
+    }  # fmt: skip
+    detail = {
+        "jobPostingInfo": {
+            "id": "abc", "jobReqId": "R1324330", "title": "Senior Scientist",
+            "jobDescription": "<p>Antibody engineering</p>", "location": "UK - Stevenage",
+            "externalUrl": f"https://{WD}/Careers/job/UK---Stevenage/Senior_R1324330-1",
+        }
+    }  # fmt: skip
+    http, seen = _http(
+        settings,
+        {"/robots.txt": "", f"{WD_API}/jobs": listing,
+         f"{WD_API}/job/UK---Stevenage/Senior_R1324330-1": detail},
+    )  # fmt: skip
+    source = CompanyCareersSource([], http, settings)
+    source.list_only = True
+    board = CompanyBoard(name="Acme", ats="workday", url=f"https://{WD}/en-US/Careers")
+    query = SearchQuery(titles=["Scientist"], posted_within_days=3)
+    first, second = source.fetch_board(board, query)
+    assert not any("/job/" in str(r.url) for r in seen)  # nothing opened while listing
+    assert first.id == "workday:acme:R1324330" and first.description == ""  # the advert's id
+    assert first.location == "UK - Stevenage" and first.posted_at is not None
+    assert second.id == "workday:acme:4969219" and second.location is None  # "3 Locations"
+    full = source.enrich(first)
+    assert full.id == first.id and full.description == "Antibody engineering"
+    assert sum("/job/" in str(r.url) for r in seen) == 1
+
+
+def test_a_workday_refusal_sets_all_of_workday_aside(settings: Settings) -> None:
+    """Its limit counts every employer's site and data centre together."""
+    posts: list[str] = []
+    refusals = iter([True])
+
+    def refuse(request: httpx.Request) -> httpx.Response | None:
+        return httpx.Response(429) if next(refusals, False) else None
+
+    http = _workday_refusing(settings, refuse, posts)
+    boards = [
+        CompanyBoard(name=n, ats="workday", url=f"https://{n}.{dc}.myworkdayjobs.com/Careers")
+        for n, dc in (("a", "wd5"), ("b", "wd1"), ("c", "wd3"))
+    ]
+    source = CompanyCareersSource(boards, http, settings)
+    source.settings = settings.model_copy(update={"company_workers": 1})
+    found = source.fetch(SearchQuery(titles=["Scientist"], posted_within_days=3))
+    # b and c were not asked until the second try, which read all three
+    assert posts == ["a.wd5.myworkdayjobs.com", "b.wd1.myworkdayjobs.com",
+                     "c.wd3.myworkdayjobs.com"]  # fmt: skip
+    assert sorted(j.company for j in found) == ["a", "b", "c"]
+
+
+def test_a_workday_browser_check_ends_workday_for_the_search(settings: Settings) -> None:
+    """A bot check is not lifted in a minute: no second try, said as it is, nothing opened."""
+    posts: list[str] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response | None:
+        return httpx.Response(429, headers={"cf-mitigated": "challenge"}, text="<html>")
+
+    http = _workday_refusing(settings, refuse, posts)
+    boards = [
+        CompanyBoard(name=n, ats="workday", url=f"https://{n}.wd5.myworkdayjobs.com/Careers")
+        for n in ("a", "b")
+    ]
+    source = CompanyCareersSource(boards, http, settings)
+    assert source.fetch(SearchQuery(titles=["Scientist"], posted_within_days=3)) == []
+    assert "browser check" in " ".join(source.errors.values())
+    listed = JobPosting(
+        id="workday:a:R1", title="Scientist", company="a", source="workday:a",
+        url="https://a.wd5.myworkdayjobs.com/Careers/job/S_R1",
+    )  # fmt: skip
+    with pytest.raises(SourceError, match="blocked"):
+        source.enrich(listed)  # set aside: not asked
+
+
+def test_a_long_retry_after_skips_the_second_try(settings: Settings) -> None:
+    asked: list[str] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response | None:
+        asked.append(request.url.host)
+        return httpx.Response(429, headers={"retry-after": "3600"})
+
+    http = _workday_refusing(settings, refuse)
+    board = CompanyBoard(name="a", ats="workday", url="https://a.wd5.myworkdayjobs.com/Careers")
+    source = CompanyCareersSource([board], http, settings)
+    assert source.fetch(SearchQuery(titles=["Scientist"], posted_within_days=3)) == []
+    assert len(asked) == 1 and resting(settings, "workday")
+
+
+def test_workday_country_filters_and_robots_are_kept_across_searches(settings: Settings) -> None:
+    def jobs(request: httpx.Request) -> dict[str, Any]:
+        if json.loads(request.content)["limit"] == 1:
+            return {"total": 0, "jobPostings": [], "facets": WD_FACETS}
+        return {"total": 0, "jobPostings": []}
+
+    board = CompanyBoard(name="Acme", ats="workday", url=f"https://{WD}/Careers")
+    query = SearchQuery(titles=["Scientist"], country="United Kingdom", posted_within_days=3)
+    asked = []
+    for _ in range(2):  # two searches, each with its own reader and client
+        http, seen = _http(settings, {"/robots.txt": "", f"{WD_API}/jobs": jobs})
+        CompanyCareersSource([], http, settings).fetch_board(board, query)
+        asked.append(len(seen))
+    assert asked == [3, 1]  # robots.txt, country filter, listing; then the listing only
+
+
+def test_the_employer_feed_opens_one_workday_posting(settings: Settings) -> None:
+    from src.jobs.sources.companies import EmployerFeedReader
+
+    save_companies(
+        settings.companies_path,
+        [CompanyBoard(name="Acme", ats="workday", url=f"https://{WD}/Careers")],
+    )
+    listing = {
+        "total": 2,
+        "jobPostings": [
+            {"title": "Senior Scientist", "externalPath": "/job/Senior_R1"},
+            {"title": "Scientist", "externalPath": "/job/Sci_R2"},
+        ],
+    }
+    detail = {"jobPostingInfo": {"id": "1", "jobReqId": "R1", "title": "Senior Scientist",
+                                 "jobDescription": "<p>" + "Assays. " * 100 + "</p>"}}  # fmt: skip
+    http, seen = _http(
+        settings,
+        {"/robots.txt": "", f"{WD_API}/jobs": listing, f"{WD_API}/job/Senior_R1": detail},
+    )
+    reader = EmployerFeedReader(settings, http)
+    job = JobPosting(id="linkedin:5", title="Senior Scientist", company="Acme",
+                     source="linkedin_search", description="Short.")  # fmt: skip
+    assert "Assays" in reader.enrich(job).description
+    assert [str(r.url).rsplit("/", 1)[-1] for r in seen if "/job/" in str(r.url)] == ["Senior_R1"]
+    assert all(json.loads(r.content)["limit"] == 20 for r in seen if r.method == "POST")
+
+
+def test_listed_workday_postings_open_in_one_lane_and_report_a_browser_check() -> None:
+    from src.jobs.sources.companies import BOT_CHECKED
+    from src.services.search_service import _lanes, _partial_detail
+
+    jobs = [
+        JobPosting(id=f"workday:{t}:R1", title="Scientist", company=t, source=f"workday:{t}")
+        for t in ("gsk", "pfizer")
+    ]
+    assert list(_lanes(jobs)) == ["Workday"]
+    detail = _partial_detail("company", {"company:GSK": BOT_CHECKED})
+    assert detail is not None and "browser check" in detail and "too many" not in detail
 
 
 def test_other_sites_are_paced_on_their_own() -> None:

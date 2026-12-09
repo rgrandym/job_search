@@ -18,7 +18,13 @@ from src.cv.models import Experience, MasterCV
 from src.jobs import fetcher, scorer
 from src.jobs.matcher import JobMatcher, build_profile, profile_from_query, years_of_experience
 from src.jobs.models import JobPosting, SearchQuery
-from src.jobs.sources.base import HttpFetcher, SourceError, extract_jsonld_jobs, posting_from_jsonld
+from src.jobs.sources.base import (
+    HttpFetcher,
+    SourceError,
+    extract_jsonld_jobs,
+    forget_kept_robots,
+    posting_from_jsonld,
+)
 from src.jobs.sources.companies import CompanyBoard, CompanyCareersSource
 from src.jobs.sources.inbox import InboxSource, parse_alert_email
 from src.jobs.sources.job_boards import AdzunaSource, ReedSource
@@ -500,6 +506,7 @@ def test_careers_page_jsonld_respects_robots(settings: Settings) -> None:
     [job] = src.fetch(SearchQuery())
     assert job.title == "Platform Engineer" and job.location == "Leeds, UK"
 
+    forget_kept_robots()  # the site's robots.txt changed since (kept for hours in the app)
     blocked = _http(settings, {"/robots.txt": "User-agent: *\nDisallow: /", "/jobs": JSONLD_PAGE})
     src = CompanyCareersSource(
         [CompanyBoard(name="Example Corp", ats="careers_page", url="https://ex.com/jobs")],

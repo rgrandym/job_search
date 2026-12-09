@@ -481,6 +481,7 @@ def _discover(
 ) -> DiscoveryReport:
     http = http or HttpFetcher(settings)
     source = CompanyCareersSource([], http, settings)
+    source.list_only = True  # a probe needs a board's answer, not its postings
     cache_path, today = discovery_path(settings), date.today()
     cache = _load_cache(cache_path)
     listing = cache.directories.get(directory)
@@ -609,6 +610,7 @@ def learn_employers(
             or (e.board is None and (today - e.checked_on).days > MAX_AGE_DAYS)
         ][:limit]
         source = CompanyCareersSource([], http or HttpFetcher(settings), settings)
+        source.list_only = True  # a probe needs a board's answer, not its postings
         for employer in todo:
             board, note = learn_board(source, employer)
             employer.board, employer.note, employer.checked_on = board, note, today
@@ -705,6 +707,7 @@ def add_company(
     if not name or urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).netloc:
         raise ValueError("Give the company's name and its website or careers page link")
     source = CompanyCareersSource([], http or HttpFetcher(settings), settings)
+    source.list_only = True  # a probe needs a board's answer, not its postings
     board = _ats_link(source, name, url)
     note = ""
     if board is None:

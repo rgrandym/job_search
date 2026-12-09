@@ -28,9 +28,12 @@ Workday, iCIMS, SmartRecruiters and BambooHR list jobs first and open at most
 
 Workday limits a computer across all its employers' sites (user's report 2026-12-03), so its
 boards are read one at a time, at one pace (`base.pace_key`), a search with a date window lists each
-board's newest postings once instead of searching term by term. A "too many requests" sets
-that data centre aside while the others are read; its boards are then tried once more, and only
-a second refusal rests it between searches (`sources.rest`).
+board's newest postings once instead of searching term by term. In a search (`list_only`) a
+board is only listed: its postings are opened later, and only those on the shortlist
+(`CompanyCareersSource.enrich`; 2026-12-09: opening up to 12 per board drew Cloudflare's bot
+check on all of Workday). A refusal sets all of Workday aside, since its limit is shared; a
+plain "slow down" is tried once more at the end (after its Retry-After), a bot check is not, and
+only a refusal that stands rests Workday between searches (`sources.rest`).
 
 Companies are listed in `data/companies.json` (see data/examples/companies.example.json):
     [{"name": "Acme", "ats": "greenhouse", "token": "acme"},
@@ -49,11 +52,11 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, timedelta
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
@@ -67,6 +70,7 @@ from src.jobs.sources.base import (
     BLOCKED_PREFIX,
     HttpFetcher,
     SourceError,
+    bot_check,
     country_code,
     country_names,
     extract_jsonld_jobs,
@@ -116,12 +120,24 @@ WORKDAY_PAGE = 20  # Workday's maximum page size
 WORKDAY_MAX_LISTED = 200  # per search term; titles are shortlisted before opening any
 WORKDAY_RECENT_MAX = 100  # newest postings listed per board when the search has a date window
 ASKED_TO_WAIT = "asked us to slow down"  # said of boards not asked because of it
+WORKDAY = "workday"  # one hold and rest for all of Workday: its limit is shared (2026-12-09)
+WORKDAY_RETRY_MAX_S = 300.0  # a Retry-After longer than this skips the second try
+WORKDAY_FACETS_KEEP_S = 12 * 3600.0  # a board's country filter, kept across searches
+BOT_CHECKED = (
+    f"{BLOCKED_PREFIX}: Workday's careers sites answered with a browser check (bot protection), "
+    "so they were not asked again in this search; your next search asks them again"
+)
 WORKDAY_TERMS = 4  # terms searched per board when it has none
 ICIMS_MAX_PAGES = 5
 _WORKDAY_URL = re.compile(
     r"https://(?P<tenant>[\w-]+)\.(?P<dc>wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?"
     r"(?P<site>[\w-]+)"
 )
+_WORKDAY_JOB = re.compile(
+    r"https://(?P<tenant>[\w-]+)\.(?P<dc>wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?"
+    r"(?P<site>[\w-]+)(?P<path>/job/.+)$"
+)
+_N_LOCATIONS = re.compile(r"^\d+ locations?$", re.IGNORECASE)
 _ICIMS_LINK = re.compile(
     r'href="(?P<url>https://[^"]+/jobs/\d+/[^"?]+/job)[^"]*"[^>]*title="\d+ - (?P<title>[^"]+)"'
 )
@@ -285,18 +301,27 @@ class EmployerFeedReader:
 
     name = "employer_feed"
 
-    def __init__(self, settings: Settings | None = None, http: HttpFetcher | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        http: HttpFetcher | None = None,
+        source: CompanyCareersSource | None = None,
+    ) -> None:
         self.settings = settings or get_settings()
         path = self.settings.companies_path
         self.boards = load_companies(path) if path.exists() else []
-        self.source = CompanyCareersSource(self.boards, http, self.settings)
+        # The search's own reader when given, so Workday's pace and refusals are shared with it
+        # (2026-12-09: this reader read whole Workday boards with a pace of its own).
+        self.source = source or CompanyCareersSource(self.boards, http, self.settings)
+        self.source.list_only = True  # list the board, then open only the job found
 
     def enrich(self, job: JobPosting) -> JobPosting:
         """`job` with its feed posting's text, or `job` itself when the feed lacks it."""
         board = next((b for b in self.boards if same_company(b.name, job.company)), None)
         if board is None or job.source.startswith(f"{board.ats}:"):
             return job
-        found = self.source.fetch_board(board, SearchQuery(titles=[job.title]))
+        query = SearchQuery(titles=[job.title], limit=WORKDAY_PAGE)
+        found = self.source.fetch_board(board, query)
         title = job.title.casefold()
         best = max(
             found,
@@ -305,6 +330,7 @@ class EmployerFeedReader:
         )
         if best is None or SequenceMatcher(None, best.title.casefold(), title).ratio() < SAME_TITLE:
             return job
+        best = self.source.enrich(best)  # a listed Workday posting is opened now
         if len(best.description) <= len(job.description):
             return job
         return job.model_copy(
@@ -332,15 +358,19 @@ class CompanyCareersSource(CareerSiteFeeds):
         self.errors: dict[str, str] = {}
         # Open postings based abroad too (the candidate would relocate): set by the search.
         self.open_abroad = False
+        # List Workday boards without opening postings; the search opens its shortlist (`enrich`).
+        self.list_only = False
         self._workday_turn = threading.Lock()  # one Workday board at a time
         self._forget_refusals()
 
     def _forget_refusals(self) -> None:
-        """A new search: no Workday data centre has refused yet."""
-        self._held: set[str] = set()  # data centres set aside for now
+        """A new search: Workday has not refused yet."""
+        self._held: set[str] = set()  # servers set aside for now (`WORKDAY`)
         self._refusals: dict[str, int] = {}
         self._again: set[str] = set()  # boards (`CompanyBoard.key`) to try once more
         self._refused_at = 0.0
+        self._wait_s = self.settings.workday_retry_s  # before the second try
+        self._bot_checked = False  # a browser check is not lifted within the search
 
     def fetch(self, query: SearchQuery) -> list[JobPosting]:
         if not self.companies:
@@ -354,7 +384,8 @@ class CompanyCareersSource(CareerSiteFeeds):
             raise SourceError("Every company job board is switched off")
         self._forget_refusals()
         jobs = self._read_boards(list(boards.values()), query)
-        jobs += self._second_try([c for c in boards.values() if c.key in self._again], query)
+        if not self._bot_checked and self._wait_s <= WORKDAY_RETRY_MAX_S:
+            jobs += self._second_try([c for c in boards.values() if c.key in self._again], query)
         jobs = list({j.id: j for j in jobs}.values())  # a board read twice
         jobs = [j for j in jobs if query.is_loosely_relevant(j) and query.is_recent(j)]
         if query.remote_only:
@@ -374,7 +405,7 @@ class CompanyCareersSource(CareerSiteFeeds):
         if not boards:
             return []
         try:
-            pause(self._refused_at + self.settings.workday_retry_s - time.monotonic())
+            pause(self._refused_at + self._wait_s - time.monotonic())
         except SourceError:  # the search was stopped: keep what was read
             return []
         self._held.clear()
@@ -734,68 +765,143 @@ class CompanyCareersSource(CareerSiteFeeds):
         api = (
             f"https://{m['tenant']}.{m['dc']}.myworkdayjobs.com/wday/cxs/{m['tenant']}/{m['site']}"
         )
-        servers = f"workday:{m['dc']}"  # Workday refuses a computer per data centre
-        if why := on_hold(self.settings, servers):
-            raise SourceError(f"{BLOCKED_PREFIX}: Workday's {m['dc']} careers sites are {why}")
-        if servers in self._held:
-            self._again.add(c.key)
-            raise SourceError(
-                f"{BLOCKED_PREFIX}: Workday's {m['dc']} careers sites {ASKED_TO_WAIT}"
-            )
+        self._workday_asked(c)
         try:
             listed, places = self._workday_listing(api, query)
         except SourceError as exc:
-            self._refused(exc, servers, c)
-            raise
+            self._reraise(exc, c)
+        keep = self._shortlist(query, {k: str(row.get("title") or "") for k, row in listed.items()})
+        if self.list_only:
+            answered(self.settings, WORKDAY)
+            return [self._workday_listed(c, m, path, listed[path]) for path in keep]
         jobs: list[JobPosting] = []
-        for path in self._shortlist(query, listed):
+        for path in keep:
             try:
                 jobs.append(self._workday_job(c, api, m["tenant"], path, places))
             except SourceError as exc:
-                if not self._refused(exc, servers, c):
+                if (why := self._refused(exc, c)) is None:
                     raise
-                self.errors[c.name] = str(exc)  # keep what was read; ask no more
+                self.errors[c.name] = str(why)  # keep what was read; ask no more
                 return jobs
-        answered(self.settings, servers)
+        answered(self.settings, WORKDAY)
         return jobs
 
-    def _refused(self, exc: SourceError, servers: str, c: CompanyBoard) -> bool:
-        """Whether `exc` was a "too many requests"; if so its servers are set aside, and rest
-        between searches (`sources.rest`) once they refused the second try too."""
+    def _workday_asked(self, c: CompanyBoard | None) -> None:
+        """Raise when Workday is set aside: resting (work the app starts) or refused earlier in
+        this search (its board, if any, is tried once more at the end)."""
+        if why := on_hold(self.settings, WORKDAY):
+            raise SourceError(f"{BLOCKED_PREFIX}: Workday's careers sites are {why}")
+        if WORKDAY in self._held:
+            if c is not None:
+                self._again.add(c.key)
+            raise SourceError(f"{BLOCKED_PREFIX}: Workday's careers sites {ASKED_TO_WAIT}")
+
+    def _refused(self, exc: SourceError, c: CompanyBoard | None) -> SourceError | None:
+        """The error to report when `exc` was Workday refusing (a "too many requests" or a
+        browser check), else None. All of Workday is then set aside for this search; a plain
+        "slow down" gets one more try after its Retry-After, a browser check does not, and
+        Workday rests between searches (`sources.rest`) once a refusal stands."""
         slow = slow_down_status(exc)
         if slow is None:
-            return False
-        self._held.add(servers)
-        self._again.add(c.key)
+            return None
+        self._held.add(WORKDAY)
+        if c is not None:
+            self._again.add(c.key)
         self._refused_at = time.monotonic()
-        self._refusals[servers] = self._refusals.get(servers, 0) + 1
-        if self._refusals[servers] > 1:
-            rest(self.settings, servers, "too many requests")
-        return True
+        self._wait_s = max(self._wait_s, slow[1] or 0.0)
+        self._refusals[WORKDAY] = self._refusals.get(WORKDAY, 0) + 1
+        if bot_check(exc):
+            self._bot_checked = True
+            rest(self.settings, WORKDAY, "browser check")
+            return SourceError(BOT_CHECKED)
+        if self._refusals[WORKDAY] > 1 or self._wait_s > WORKDAY_RETRY_MAX_S:
+            rest(self.settings, WORKDAY, "too many requests")
+        return exc
 
-    def _workday_listing(self, api: str, query: SearchQuery) -> tuple[dict[str, str], list[str]]:
-        """(externalPath -> title, searched places). With a date window, the board's newest
-        postings once (user's decision 2026-12-03: one listing, not a search per term); else
-        the first `WORKDAY_TERMS` terms."""
+    def _reraise(self, exc: SourceError, c: CompanyBoard | None) -> NoReturn:
+        """Raise `exc`, or the plainer error `_refused` gives for it."""
+        why = self._refused(exc, c)
+        if why is None or why is exc:
+            raise exc
+        raise why from exc
+
+    def enrich(self, job: JobPosting) -> JobPosting:
+        """A listed Workday posting (`list_only`) with its full text, opened on its own; any
+        other posting as it is. Raises SourceError when Workday refuses or is set aside."""
+        m = _WORKDAY_JOB.match(job.url or "") if job.source.startswith("workday:") else None
+        if m is None or job.description:
+            return job
+        self._workday_asked(None)
+        api = (
+            f"https://{m['tenant']}.{m['dc']}.myworkdayjobs.com/wday/cxs/{m['tenant']}/{m['site']}"
+        )
+        board = CompanyBoard(name=job.company, ats="workday", url=job.url)
+        try:
+            with self._workday_turn:
+                full = self._workday_job(board, api, m["tenant"], m["path"], [])
+        except SourceError as exc:
+            self._reraise(exc, None)
+        # The listing's id stays: verdicts, labels and the tracker already know the posting by it.
+        return full.model_copy(update={"id": job.id, "location": full.location or job.location})
+
+    def _workday_listed(
+        self, c: CompanyBoard, m: re.Match[str], path: str, row: dict[str, Any]
+    ) -> JobPosting:
+        """A posting as Workday's listing shows it: title, place and age, no text yet."""
+        title = str(row.get("title") or "")
+        where = str(row.get("locationsText") or "").strip()
+        location = None if not where or _N_LOCATIONS.match(where) else where
+        posted = row.get("postedOn")
+        return JobPosting(
+            id=f"workday:{m['tenant']}:{workday_req_id(path, row)}",
+            title=title,
+            company=c.name,
+            location=location,
+            work_arrangement=infer_arrangement(title, location),
+            description="",
+            url=f"https://{m['tenant']}.{m['dc']}.myworkdayjobs.com/{m['site']}{path}",
+            posted_at=date.today() - timedelta(days=workday_age_days(posted)) if posted else None,
+            source=f"workday:{m['tenant']}",
+        )
+
+    def _workday_listing(
+        self, api: str, query: SearchQuery
+    ) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        """(externalPath -> listing row, searched places). With a date window, the board's
+        newest postings once (user's decision 2026-12-03: one listing, not a search per term);
+        else the first `WORKDAY_TERMS` terms, at most `query.limit` postings each (the
+        employer-feed reader looks for one job)."""
         places = country_names(query.country) or [p.lower() for p in query.locations]
-        facets: dict[str, list[str]] | None = {}
-        if places:
-            first = self.http.post(
-                f"{api}/jobs", json=_workday_body({}, "", 0, 1), check_robots=True
-            ).json()
-            facets = workday_location_facets(first.get("facets") or [], places)
+        facets = self._workday_facets(api, places) if places else {}
         if facets is None:
             return {}, places  # the board's country filter has no entry for the searched country
         away = None if facets or self.open_abroad else elsewhere(query)
         if query.posted_within_days:
             days = query.posted_within_days
             return self._workday_list(api, facets, "", days, WORKDAY_RECENT_MAX, away), places
-        listed: dict[str, str] = {}
+        listed: dict[str, dict[str, Any]] = {}
         terms = query.search_terms()[:WORKDAY_TERMS]
         per_term = max(WORKDAY_PAGE, WORKDAY_MAX_LISTED // len(terms))
+        per_term = min(per_term, max(WORKDAY_PAGE, query.limit))
         for term in terms:
             listed.update(self._workday_list(api, facets, term, None, per_term, away))
         return listed, places
+
+    def _workday_facets(self, api: str, places: list[str]) -> dict[str, list[str]] | None:
+        """The board's country filter for `places` (None: it has no entry for them), asked
+        once per `WORKDAY_FACETS_KEEP_S`: it rarely changes, and each ask is a request."""
+        key = (api, tuple(places))
+        with _FACETS_LOCK:
+            kept = _KEPT_FACETS.get(key)
+        if kept and time.monotonic() - kept[0] < WORKDAY_FACETS_KEEP_S:
+            return kept[1]
+        first = self.http.post(
+            f"{api}/jobs", json=_workday_body({}, "", 0, 1), check_robots=True
+        ).json()
+        facets = workday_location_facets(first.get("facets") or [], places)
+        with _FACETS_LOCK:
+            _KEPT_FACETS[key] = (time.monotonic(), facets)
+        return facets
 
     def _workday_list(
         self,
@@ -805,14 +911,14 @@ class CompanyCareersSource(CareerSiteFeeds):
         max_days: int | None = None,
         max_listed: int = WORKDAY_MAX_LISTED,
         away: Callable[[str], bool] | None = None,
-    ) -> dict[str, str]:
-        """externalPath -> title for one search term ("" lists the newest postings), paging up
+    ) -> dict[str, dict[str, Any]]:
+        """externalPath -> listing row for one search term ("" lists the newest postings), paging up
         to `max_listed` and skipping postings older than `max_days` (their "Posted 3 Days Ago"
         label) and, when given, those whose listed `locationsText` is `away` (based
         elsewhere). A page with nothing recent ends the listing. UNVERIFIED: an empty search
         is assumed to list newest first, as careers sites show it; if not, `max_listed`
         still bounds it."""
-        listed: dict[str, str] = {}
+        listed: dict[str, dict[str, Any]] = {}
         total = max_listed
         for offset in range(0, max_listed, WORKDAY_PAGE):
             body = _workday_body(facets, term, offset, WORKDAY_PAGE)
@@ -827,7 +933,7 @@ class CompanyCareersSource(CareerSiteFeeds):
             ]
             listed.update(
                 {
-                    p["externalPath"]: p.get("title", "")
+                    p["externalPath"]: p
                     for p in recent
                     if not (away and away(str(p.get("locationsText") or "")))
                 }
@@ -953,6 +1059,28 @@ def elsewhere(query: SearchQuery) -> Callable[[str], bool] | None:
         return code not in named
 
     return away
+
+
+_KEPT_FACETS: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, list[str]] | None]] = {}
+_FACETS_LOCK = threading.Lock()
+
+
+def forget_kept_facets() -> None:
+    """Drop every kept Workday country filter (tests start without them)."""
+    with _FACETS_LOCK:
+        _KEPT_FACETS.clear()
+
+
+def workday_req_id(path: str, row: dict[str, Any]) -> str:
+    """The requisition id a listed posting's own page gives as `jobReqId`, so a posting keeps
+    one id whether it was listed or opened: Workday shows it in `bulletFields` and ends the
+    posting's path with it ("..._R1324330-1"; checked on Danaher's and Pfizer's boards,
+    2026-12-09). UNVERIFIED elsewhere: without such a field, the path's end less its "-1"."""
+    tail = path.rsplit("/", 1)[-1].rsplit("_", 1)[-1]
+    for field in row.get("bulletFields") or []:
+        if field and str(field) in tail:
+            return str(field)
+    return re.sub(r"-\d+$", "", tail) or path
 
 
 def workday_brand(info: dict[str, Any], company: str) -> str:

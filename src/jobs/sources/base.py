@@ -197,6 +197,16 @@ def slow_down_status(exc: Exception) -> tuple[int, float | None] | None:
     return status, float(after) if after.strip().isdigit() else None
 
 
+def bot_check(exc: Exception) -> bool:
+    """Whether a failed request was answered with Cloudflare's browser check (`cf-mitigated:
+    challenge`, sent with 429 by Workday, checked live 2026-12-09) rather than a plain "slow
+    down": it is not lifted within minutes, and it is never answered by this app."""
+    cause = exc.__cause__
+    if not isinstance(cause, httpx.HTTPStatusError):
+        return False
+    return str(cause.response.headers.get("cf-mitigated", "")).lower() == "challenge"
+
+
 def _site_down(url: str, status: int) -> SiteUnavailable:
     """The error for a host that answered with its own maintenance page."""
     host = urlsplit(url).netloc or url
@@ -311,7 +321,7 @@ class HttpFetcher:
         parts = urlsplit(url)
         root = f"{parts.scheme}://{parts.netloc}"
         with self._lock:
-            cached = self._robots.get(root)
+            cached = self._robots.get(root) or _kept_robots(root)
         if cached is None:
             rp = RobotFileParser()
             self._wait_turn(parts.netloc)  # a request like any other to the site
@@ -319,11 +329,34 @@ class HttpFetcher:
             try:
                 resp = self.client.get(f"{root}/robots.txt")
                 rp.parse(resp.text.splitlines() if resp.status_code == 200 else [])
+                if resp.status_code in (200, 404):  # the site's answer, not a refusal
+                    with _KEPT_LOCK:
+                        _KEPT_ROBOTS[root] = (time.monotonic(), rp)
             except httpx.HTTPError:
                 rp.parse([])
             with self._lock:
                 cached = self._robots.setdefault(root, rp)
         return cached.can_fetch(self.settings.http_user_agent, url)
+
+
+# robots.txt answers kept across searches (2026-12-09: each of 62 Workday sites asked for its
+# robots.txt every search, a tenth of the requests that drew Workday's bot check).
+ROBOTS_KEEP_S = 6 * 3600.0
+_KEPT_ROBOTS: dict[str, tuple[float, RobotFileParser]] = {}
+_KEPT_LOCK = threading.Lock()
+
+
+def _kept_robots(root: str) -> RobotFileParser | None:
+    """`root`'s robots.txt as read within the last `ROBOTS_KEEP_S`, if it was."""
+    with _KEPT_LOCK:
+        kept = _KEPT_ROBOTS.get(root)
+    return kept[1] if kept and time.monotonic() - kept[0] < ROBOTS_KEEP_S else None
+
+
+def forget_kept_robots() -> None:
+    """Drop every kept robots.txt (tests start without them)."""
+    with _KEPT_LOCK:
+        _KEPT_ROBOTS.clear()
 
 
 # ------------------------------------------------------------------ parsing helpers
