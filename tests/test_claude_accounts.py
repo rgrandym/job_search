@@ -520,3 +520,32 @@ def test_signing_in_runs_setup_token_and_keeps_its_token(
     assert saved is not None and saved.email == "work@example.com"
     assert saved.token.get_secret_value() == "sk-ant-oat01-" + "b" * 40
     assert calls[0][1]["on_done"]("cancelled", 1) is None  # a stopped sign-in says nothing
+
+
+def test_a_saved_sign_in_without_an_email_asks_its_folder_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[str | None] = []
+
+    def folder_status(config_dir: str | None = None, **_: Any) -> dict[str, Any]:
+        asked.append(config_dir)
+        return {"installed": True, "logged_in": True, "email": "me@example.com"}
+
+    monkeypatch.setattr(backend, "claude_binary", lambda: "/bin/claude")
+    monkeypatch.setattr(backend, "claude_code_status", folder_status)
+    claude_accounts.save_token("default", "sk-ant-oat01-me")  # sign-in could not name it
+
+    assert claude_accounts.status(claude_accounts.DEFAULT)["email"] == "me@example.com"
+    saved = claude_accounts.token("default")
+    assert saved is not None and saved.email == "me@example.com"
+    claude_accounts.forget_status()
+    claude_accounts.status(claude_accounts.DEFAULT)
+    assert asked == [None]  # asked once, never again
+
+
+def test_a_call_logs_its_cost_on_its_account() -> None:
+    data = {**json.loads(_ok()), "total_cost_usd": 0.042}
+    backend._result(0, json.dumps(data), "", "default")
+    window = usage.UsageWindow(name="5h")
+    assert usage.window_cost(claude_accounts.spent_key("default"), window) == 0.042
+    assert usage.window_tokens(claude_accounts.spent_key("default"), window) == 12

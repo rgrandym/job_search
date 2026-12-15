@@ -65,7 +65,7 @@ function WindowLine({ win, now, threshold }: { win: PlanWindow; now: number; thr
       <span className="w-14 shrink-0 text-faint">{WINDOW_LABEL[win.name] ?? win.name}</span>
       <div
         className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface"
-        title={`${used != null ? `${Math.round(used)}% used` : "The plan reports its share only near the limit"}${win.tokens ? ` · this app used ${win.tokens.toLocaleString()} tokens in this window` : ""}`}
+        title={`${used != null ? `${Math.round(used)}% used` : "The plan reports its share only near the limit"}${win.tokens ? ` · this app used ${win.tokens.toLocaleString()} tokens in this window` : ""}${win.cost != null ? ` · $${win.cost.toFixed(2)} at API prices` : ""}`}
       >
         {/* The filled width is usage; a rejected limit fills the bar even if its last share was stale. */}
         <div
@@ -73,9 +73,12 @@ function WindowLine({ win, now, threshold }: { win: PlanWindow; now: number; thr
           style={{ width: `${used == null ? 100 : used}%` }}
         />
       </div>
-      <span className={cn("w-52 shrink-0 text-right tabular-nums", spent ? "text-bad" : low ? "text-warn" : "text-faint")}>
+      <span className={cn("min-w-52 shrink-0 text-right tabular-nums", spent ? "text-bad" : low ? "text-warn" : "text-faint")}>
         {text}
         {!!win.tokens && <span title="Tokens this app used inside this window"> · {tokenCount(win.tokens)} tokens used by this app</span>}
+        {win.cost != null && (
+          <span title="What this app's calls in this window would cost at API prices (the plan is paid by subscription)"> · ${win.cost.toFixed(2)}</span>
+        )}
         {win.resets_at != null && win.resets_at > now && <span title={`Resets ${clockLabel(win.resets_at)}`}> · resets in {until(win.resets_at - now)}</span>}
       </span>
     </div>

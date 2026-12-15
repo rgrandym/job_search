@@ -283,7 +283,7 @@ def _result(
         tail = "\n".join((stdout + stderr).strip().splitlines()[-8:])
         raise _error(events, data, returncode, tail, account_id)
     _record_limits(events, account_id)
-    usage.record_account_tokens(account_id, *_tokens(data))
+    usage.record_account_tokens(account_id, *_tokens(data), _cost(data))
     if data.get("structured_output") is None:
         raise LLMError("Claude Code returned no structured output")
     return data
@@ -351,6 +351,12 @@ def _tokens(data: dict[str, Any]) -> tuple[int, int]:
     u = data.get("usage") or {}
     keys = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
     return sum(int(u.get(k) or 0) for k in keys), int(u.get("output_tokens") or 0)
+
+
+def _cost(data: dict[str, Any]) -> float | None:
+    """The call's cost at API prices as the CLI states it (`total_cost_usd`), if it does."""
+    cost = data.get("total_cost_usd")
+    return float(cost) if isinstance(cost, (int, float)) and cost >= 0 else None
 
 
 # ------------------------------------------------------------------ providers
@@ -503,7 +509,7 @@ def _native_result(
         raise _error(events, data, code, tail, account_id)
     _record_limits(events, account_id)
     tokens_in, tokens_out = _tokens(data)
-    usage.record_account_tokens(account_id, tokens_in, tokens_out)
+    usage.record_account_tokens(account_id, tokens_in, tokens_out, _cost(data))
     native_id = str(data.get("session_id") or "")
     return NativeTurn(
         text=str(data.get("result") or ""),

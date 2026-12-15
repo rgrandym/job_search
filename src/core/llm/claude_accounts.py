@@ -73,6 +73,7 @@ _accounts: list[ClaudeAccount] = []
 _status: dict[str, tuple[float, dict[str, Any]]] = {}  # id -> (checked_at, status)
 _signed_out: dict[str, float] = {}  # id -> when a call found it signed out
 _tokens: dict[str, SavedToken] = {}  # id -> its long-lived sign-in
+_email_asked: set[str] = set()  # saved sign-ins without an email whose folder was asked once
 _tokens_stamp: tuple[int, int] | None = None
 
 
@@ -85,6 +86,7 @@ def configure(data_dir: Path | None) -> None:
         _status.clear()
         _signed_out.clear()
         _tokens.clear()
+        _email_asked.clear()
         _tokens_stamp = None
         if data_dir is None:
             return
@@ -456,6 +458,13 @@ def status(account: ClaudeAccount, max_age: float = STATUS_TTL_S) -> dict[str, A
         return hit[1]
     saved = _tokens.get(account.id)
     if saved is not None and claude_binary() is not None:
+        if not saved.email and account.id not in _email_asked:
+            # Sign-in names the account from its folder; when that lookup failed the usage
+            # panel could never read this account. Ask the folder once more, as sign-in does.
+            _email_asked.add(account.id)
+            email = claude_code_status(account.config_dir, with_email=True).get("email")
+            if email:
+                remember_email(account.id, str(email))
         found = _token_status(saved)  # `claude auth status` would not check the token
     else:
         found = claude_code_status(account.config_dir, with_email=True)

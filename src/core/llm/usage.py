@@ -8,7 +8,9 @@ read-only usage request using the account's current access token. Folder access 
 never refreshed here. Codex uses `codex app-server`.
 
 Each plan window also shows the tokens this app spent inside it (`tokens`), from a short log
-of recent calls: the plans state only a percentage, never a token allowance.
+of recent calls: the plans state only a percentage, never a token allowance. Claude windows
+also show what those calls would cost at API prices (`cost`, as Claude Code reports each call);
+the plan itself is paid by subscription.
 
 Claude windows are kept per Claude account (`claude_accounts`: each signed-in folder has its
 own plan); the Claude Code provider's windows are those of the account calls run on now.
@@ -70,6 +72,7 @@ class UsageWindow(BaseModel):
     resets_at: float | None = None  # epoch seconds
     status: str | None = None  # Claude: "allowed", "allowed_warning", "rejected"
     tokens: int | None = None  # this app's tokens (input + output) inside the window so far
+    cost: float | None = None  # USD at API prices of those calls; None: no call said
 
 
 class UsageWindows(BaseModel):
@@ -140,7 +143,8 @@ _dir: Path | None = None
 _claude: dict[str, dict[str, Any]] = {}  # Claude account -> window kind -> last reading
 _spend: dict[str, dict[str, dict[str, Any]]] = {}  # day -> "provider|model" -> counters
 _exhausted: dict[str, tuple[float, str]] = {}  # provider -> (until, message)
-_recent: dict[str, list[list[float]]] = {}  # plan provider -> [[time, input, output], ...]
+# plan provider -> [[time, input, output] or [time, input, output, cost in USD], ...]
+_recent: dict[str, list[list[float]]] = {}
 
 
 def configure(data_dir: Path | None) -> None:
@@ -515,6 +519,12 @@ def _read_claude_usage(account: str, config_dir: str | None, email: str) -> None
                 state["at"] = time.time() + 280  # five-minute backoff, including the normal TTL
 
 
+NO_EMAIL_NOTE = (
+    "Claude's usage page cannot be matched to this sign-in (its email is unknown): the share "
+    "comes from this app's calls, which state it only near a limit."
+)
+
+
 def claude_plan_windows(
     ttl: float = CLAUDE_TTL_S,
     account: str = DEFAULT_ACCOUNT,
@@ -542,9 +552,10 @@ def claude_plan_windows(
                 target=_read_claude_usage, args=(account, config_dir, email), daemon=True
             ).start()
     result = claude_windows(account=account, expected_email=email)
-    note = _claude_cli.get(account, {}).get("note")
+    note = _claude_cli.get(account, {}).get("note") if email else NO_EMAIL_NOTE
     if note:
-        result.note = f"{note} Showing the last verified reading." if result.windows else note
+        last = "the last verified reading" if email else "the last reading"
+        result.note = f"{note} Showing {last}." if result.windows else note
     return result
 
 
@@ -583,7 +594,10 @@ def plan_windows(
         found = codex_plan_windows(ttl=0 if fresh else CODEX_TTL_S)
     else:
         return None
-    windows = [w.model_copy(update={"tokens": window_tokens(key, w)}) for w in found.windows]
+    windows = [
+        w.model_copy(update={"tokens": window_tokens(key, w), "cost": window_cost(key, w)})
+        for w in found.windows
+    ]
     return found.model_copy(update={"windows": windows})
 
 
@@ -593,8 +607,8 @@ def _window_seconds(name: str) -> float | None:
     return int(m.group(1)) * (3600 if m.group(2) == "h" else 86400) if m else None
 
 
-def window_tokens(provider: str, win: UsageWindow, now: float | None = None) -> int | None:
-    """This app's tokens on `provider` since `win` opened (its reset minus its length, or the
+def _window_rows(provider: str, win: UsageWindow, now: float | None) -> list[list[float]] | None:
+    """This app's calls on `provider` since `win` opened (its reset minus its length, or the
     last window-length when the reset is unknown); None when the window has no length."""
     length = _window_seconds(win.name)
     if length is None:
@@ -603,8 +617,20 @@ def window_tokens(provider: str, win: UsageWindow, now: float | None = None) -> 
     end = win.resets_at if win.resets_at and win.resets_at > now else now
     start = end - length
     with _lock:
-        rows = list(_recent.get(provider, []))
-    return int(sum(r[1] + r[2] for r in rows if r[0] >= start))
+        return [r for r in _recent.get(provider, []) if r[0] >= start]
+
+
+def window_tokens(provider: str, win: UsageWindow, now: float | None = None) -> int | None:
+    """This app's tokens on `provider` inside `win`; None when the window has no length."""
+    rows = _window_rows(provider, win, now)
+    return None if rows is None else int(sum(r[1] + r[2] for r in rows))
+
+
+def window_cost(provider: str, win: UsageWindow, now: float | None = None) -> float | None:
+    """USD at API prices of this app's calls inside `win`, from the calls that stated one;
+    None when none did (older calls, Codex) or the window has no length."""
+    priced = [r[3] for r in _window_rows(provider, win, now) or [] if len(r) > 3]
+    return round(sum(priced), 4) if priced else None
 
 
 def over_threshold(usage: UsageWindows | None, threshold: float) -> UsageWindow | None:
@@ -671,21 +697,29 @@ def record_spend(
         _codex_cache["stale"] = True  # its windows moved: read them again soon
 
 
-def record_account_tokens(account: str, input_tokens: int, output_tokens: int) -> None:
-    """Log a call on one Claude account, whose windows then are read again soon."""
+def record_account_tokens(
+    account: str, input_tokens: int, output_tokens: int, cost: float | None = None
+) -> None:
+    """Log a call on one Claude account (with its API-price `cost` when the CLI states it),
+    whose windows then are read again soon."""
     with _lock:
-        _log_recent(f"claude_code@{account}", int(input_tokens), int(output_tokens))
+        _log_recent(f"claude_code@{account}", int(input_tokens), int(output_tokens), cost)
         _claude_cli.setdefault(account, {})["stale"] = True
 
 
 RECENT_S = 8 * 86400  # longer than the longest plan window (7 days)
 
 
-def _log_recent(provider: str, input_tokens: int, output_tokens: int) -> None:
+def _log_recent(
+    provider: str, input_tokens: int, output_tokens: int, cost: float | None = None
+) -> None:
     """Add a call to the recent log (caller holds `_lock`), dropping calls past `RECENT_S`."""
     now = time.time()
     rows = [r for r in _recent.get(provider, []) if now - r[0] < RECENT_S]
-    rows.append([round(now, 1), input_tokens, output_tokens])
+    row: list[float] = [round(now, 1), input_tokens, output_tokens]
+    if cost is not None:
+        row.append(round(float(cost), 6))
+    rows.append(row)
     _recent[provider] = rows
     _write("usage_recent.json", _recent)
 

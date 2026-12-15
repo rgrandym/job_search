@@ -36,6 +36,8 @@ export interface PlanWindow {
   status: string | null;
   /** This app's tokens (input + output) inside the window so far. */
   tokens: number | null;
+  /** What those calls would cost at API prices (USD); null when no call stated it. */
+  cost?: number | null;
 }
 
 export interface PlanWindows {

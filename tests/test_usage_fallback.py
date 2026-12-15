@@ -507,3 +507,35 @@ def test_a_later_reading_of_another_window_keeps_an_expired_refusal_expired() ->
     )
     five = usage.claude_windows().windows[0]
     assert (five.name, five.used_percent, five.status) == ("5h", None, "allowed")
+
+
+def test_plan_windows_show_what_this_apps_calls_cost_per_window() -> None:
+    now = time.time()
+    usage.record_account_tokens("default", 1000, 100, 0.25)
+    usage.record_account_tokens("default", 500, 50, 0.05)
+    usage.record_account_tokens("work", 10, 1, 9.0)  # another account: not in these windows
+    usage.record_claude_limit(
+        {"rateLimitType": "five_hour", "status": "allowed", "resetsAt": now + 3600}
+    )
+    usage.record_claude_limit(
+        {"rateLimitType": "seven_day", "status": "allowed", "resetsAt": now + 86400}
+    )
+    with usage._lock:  # an older call that stated no cost: counted in tokens, not in cost
+        usage._recent["claude_code@default"].insert(0, [now - 6 * 3600, 5000, 0])
+    found = usage.plan_windows("claude_code", account="default")
+    assert found is not None
+    assert {w.name: (w.tokens, w.cost) for w in found.windows} == {
+        "5h": (1650, 0.3),
+        "7d": (6650, 0.3),
+    }
+    with usage._lock:
+        usage._recent["claude_code@default"] = [[now, 10, 1]]
+    assert usage.window_cost("claude_code@default", usage.UsageWindow(name="5h")) is None
+
+
+def test_an_account_without_an_email_says_why_its_usage_is_not_read_live() -> None:
+    usage.record_claude_reading("five_hour", 40, time.time() + 3600, "default")
+    found = usage.claude_plan_windows(account="default", email="")
+    assert found.windows[0].used_percent == 40.0
+    assert found.note.startswith(usage.NO_EMAIL_NOTE)
+    assert "last reading" in found.note
