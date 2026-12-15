@@ -394,9 +394,9 @@ Personal job-search tool: public job pages may be read, within reason.
   `sources.base.HttpFetcher` (User-Agent, per-host delay, robots checks); careers-site endpoints
   always pass `check_robots=True`. Sources run `source_workers` (3) at a time and shortlisted
   postings open in one lane per site (`enrich_workers`, 4): parallel across sites only, each
-  host keeps its delay (Workday: one board at a time, one delay for all its data centres, `base.pace_key`; a search only
+  host keeps its delay (Workday: one board at a time, one delay for all its sites, `workday_delay_s` 3 s, `base.pace_key`, 2026-12-15; a search only
   lists its boards and opens the shortlisted postings later (`list_only`, `CompanyCareersSource.enrich`),
-  robots.txt and country filters kept for hours; a 429 sets all of Workday aside, its boards are tried
+  robots.txt and country filters kept for hours, across restarts (`sources/kept.py`, `data/source_kept.json`); a 429 sets all of Workday aside, its boards are tried
   once more after `workday_retry_s` or its Retry-After, a Cloudflare browser check (`base.bot_check`) is
   never tried again in that search nor answered, 2026-12-09; with a date window each board is listed
   once, newest first, not per term; user's report 2026-12-03). Every planned term is searched (user's decision 2026-12-03), the role

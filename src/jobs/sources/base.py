@@ -27,6 +27,7 @@ from src.core.config import Settings, get_settings
 from src.core.llm.calls import abort_scope, call_group, is_cancelled, make_abortable
 from src.cv.models import WorkArrangement
 from src.jobs.models import JobPosting
+from src.jobs.sources import kept
 from src.tools.search_tools import field_term, tokenize, without_level
 
 
@@ -248,6 +249,8 @@ class HttpFetcher:
     ):
         self.settings = settings or get_settings()
         self.delay_s = self.settings.request_delay_s if delay_s is None else delay_s
+        # Workday's own, slower pace; an explicit `delay_s` sets both.
+        self.workday_delay_s = self.settings.workday_delay_s if delay_s is None else delay_s
         self.client = client or httpx.Client(
             timeout=self.settings.http_timeout_s,
             headers={"User-Agent": user_agent or self.settings.http_user_agent},
@@ -299,10 +302,12 @@ class HttpFetcher:
         """Sleep until `host` may be hit again. Slots are reserved under the lock, so threads
         sharing a host (e.g. every Greenhouse board) still keep the delay between requests;
         hosts on one platform's servers share it too (`pace_key`)."""
-        host = pace_key(host)
+        key = pace_key(host)
+        gap = self.workday_delay_s if key != host else self.delay_s
+        host = key
         with self._lock:
             now = time.monotonic()
-            slot = max(now, self._last_hit.get(host, 0.0) + self.delay_s)
+            slot = max(now, self._last_hit.get(host, 0.0) + gap)
             self._last_hit[host] = slot
         if slot > now:
             time.sleep(slot - now)
@@ -321,17 +326,19 @@ class HttpFetcher:
         parts = urlsplit(url)
         root = f"{parts.scheme}://{parts.netloc}"
         with self._lock:
-            cached = self._robots.get(root) or _kept_robots(root)
+            cached = self._robots.get(root)
+        if cached is None:
+            cached = _kept_robots(self.settings, root)
         if cached is None:
             rp = RobotFileParser()
             self._wait_turn(parts.netloc)  # a request like any other to the site
             _check_stopped()
             try:
                 resp = self.client.get(f"{root}/robots.txt")
-                rp.parse(resp.text.splitlines() if resp.status_code == 200 else [])
+                text = resp.text if resp.status_code == 200 else ""
+                rp.parse(text.splitlines())
                 if resp.status_code in (200, 404):  # the site's answer, not a refusal
-                    with _KEPT_LOCK:
-                        _KEPT_ROBOTS[root] = (time.monotonic(), rp)
+                    kept.put(self.settings, kept.ROBOTS, root, text, ROBOTS_KEEP_S)
             except httpx.HTTPError:
                 rp.parse([])
             with self._lock:
@@ -339,24 +346,24 @@ class HttpFetcher:
         return cached.can_fetch(self.settings.http_user_agent, url)
 
 
-# robots.txt answers kept across searches (2026-12-09: each of 62 Workday sites asked for its
-# robots.txt every search, a tenth of the requests that drew Workday's bot check).
+# robots.txt answers kept across searches and restarts (2026-12-09: each of 62 Workday sites
+# asked for its robots.txt every search, a tenth of the requests that drew Workday's bot check).
 ROBOTS_KEEP_S = 6 * 3600.0
-_KEPT_ROBOTS: dict[str, tuple[float, RobotFileParser]] = {}
-_KEPT_LOCK = threading.Lock()
 
 
-def _kept_robots(root: str) -> RobotFileParser | None:
+def _kept_robots(settings: Settings, root: str) -> RobotFileParser | None:
     """`root`'s robots.txt as read within the last `ROBOTS_KEEP_S`, if it was."""
-    with _KEPT_LOCK:
-        kept = _KEPT_ROBOTS.get(root)
-    return kept[1] if kept and time.monotonic() - kept[0] < ROBOTS_KEEP_S else None
+    found, text = kept.get(settings, kept.ROBOTS, root, ROBOTS_KEEP_S)
+    if not found or not isinstance(text, str):
+        return None
+    rp = RobotFileParser()
+    rp.parse(text.splitlines())
+    return rp
 
 
 def forget_kept_robots() -> None:
     """Drop every kept robots.txt (tests start without them)."""
-    with _KEPT_LOCK:
-        _KEPT_ROBOTS.clear()
+    kept.forget(kept.ROBOTS)
 
 
 # ------------------------------------------------------------------ parsing helpers

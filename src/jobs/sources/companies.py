@@ -66,6 +66,7 @@ from src.core.config import Settings, get_settings
 from src.cv.models import WorkArrangement
 from src.jobs.countries import ANYWHERE, countries_named, remote_country_ok
 from src.jobs.models import JobPosting, SearchQuery
+from src.jobs.sources import kept
 from src.jobs.sources.base import (
     BLOCKED_PREFIX,
     HttpFetcher,
@@ -890,17 +891,15 @@ class CompanyCareersSource(CareerSiteFeeds):
     def _workday_facets(self, api: str, places: list[str]) -> dict[str, list[str]] | None:
         """The board's country filter for `places` (None: it has no entry for them), asked
         once per `WORKDAY_FACETS_KEEP_S`: it rarely changes, and each ask is a request."""
-        key = (api, tuple(places))
-        with _FACETS_LOCK:
-            kept = _KEPT_FACETS.get(key)
-        if kept and time.monotonic() - kept[0] < WORKDAY_FACETS_KEEP_S:
-            return kept[1]
+        key = f"{api}|{','.join(places)}"
+        found, known = kept.get(self.settings, kept.FACETS, key, WORKDAY_FACETS_KEEP_S)
+        if found:
+            return known if isinstance(known, dict) else None
         first = self.http.post(
             f"{api}/jobs", json=_workday_body({}, "", 0, 1), check_robots=True
         ).json()
         facets = workday_location_facets(first.get("facets") or [], places)
-        with _FACETS_LOCK:
-            _KEPT_FACETS[key] = (time.monotonic(), facets)
+        kept.put(self.settings, kept.FACETS, key, facets, WORKDAY_FACETS_KEEP_S)
         return facets
 
     def _workday_list(
@@ -1061,14 +1060,9 @@ def elsewhere(query: SearchQuery) -> Callable[[str], bool] | None:
     return away
 
 
-_KEPT_FACETS: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, list[str]] | None]] = {}
-_FACETS_LOCK = threading.Lock()
-
-
 def forget_kept_facets() -> None:
     """Drop every kept Workday country filter (tests start without them)."""
-    with _FACETS_LOCK:
-        _KEPT_FACETS.clear()
+    kept.forget(kept.FACETS)
 
 
 def workday_req_id(path: str, row: dict[str, Any]) -> str:

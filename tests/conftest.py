@@ -45,6 +45,7 @@ def settings(tmp_path: Path) -> Settings:
         _env_file=None,  # type: ignore[call-arg]
         request_delay_s=0,
         linkedin_delay_s=0,
+        workday_delay_s=0,
         linkedin_cooldown_s=0,
         workday_retry_s=0,
         browser_delay_s=0,

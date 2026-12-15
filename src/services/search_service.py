@@ -1628,8 +1628,8 @@ _ID_PREFIX = {"linkedin_search": "linkedin", "company": "workday"}
 
 def _partial_detail(name: str, errors: dict[str, str]) -> str | None:
     """What went wrong part-way for a source that still returned postings, in plain words:
-    a site that began refusing automated visits first (and, for company feeds, which
-    employers' sites did), then postings it would not open, then other errors as a count."""
+    which sites refused (for company feeds, by employer), what was not asked because of it,
+    postings it would not open, then the other errors by site."""
     parts = [(key[len(name) + 1 :], plain_reason(v)) for key, v in errors.items()
              if key.startswith(f"{name}:")]  # fmt: skip
     prefix = f"enrich {_ID_PREFIX.get(name, name)}:"
@@ -1637,34 +1637,45 @@ def _partial_detail(name: str, errors: dict[str, str]) -> str | None:
     blocked = [(where, why) for where, why in parts if is_blocked(why)]
     notes: list[str] = []
     if blocked and name == "company":
-        # A board skipped because its servers rest was never asked (user's report 2026-12-03:
-        # "blocked by Abbott, Agilent ..." read as if each had refused).
-        held = [(where, why) for where, why in blocked if ASKED_TO_WAIT in why]
-        refused = sorted({where for where, why in blocked if (where, why) not in held})
-        checked = any(why == BOT_CHECKED for _, why in blocked)
-        if refused:
-            notes.append(
-                f"{BLOCKED_PREFIX} by {', '.join(refused)}: their careers sites "
-                + ("answered with a browser check (bot protection)" if checked else
-                   "limit automated visits (too many requests)")
-                + ", so their postings were skipped this time; your next search asks them again"
-            )  # fmt: skip
-        if held:
-            notes.append(
-                f"not asked this time: {', '.join(sorted({w for w, _ in held}))} "
-                f"({_unprefixed(held[0][1])})"
-            )
+        notes += _company_blocks(blocked)
     elif blocked:
         notes.append(f"{BLOCKED_PREFIX} part-way: {_unprefixed(blocked[0][1])}")
     if any(is_blocked(why) for why in unread):
         notes.append(
             f"{sum(is_blocked(why) for why in unread)} posting(s) not opened: the site is "
-            "blocking automated visits for now (bot protection); paste their text to judge them"
+            "blocking automated visits for now; paste their text to judge them"
         )
-    others = len(parts) - len(blocked)
-    if others:
-        notes.append(f"{others} other error(s)")
+    failed = [(where, why) for where, why in parts if not is_blocked(why)]
+    if failed:
+        shown = ", ".join(f"{where} ({_short(why)})" for where, why in failed[:3])
+        more = f" and {len(failed) - 3} more" if len(failed) > 3 else ""
+        notes.append(f"failed: {shown}{more}")
     return "; ".join(notes) or None
+
+
+def _company_blocks(blocked: list[tuple[str, str]]) -> list[str]:
+    """Employers whose sites refused, then how many were not asked because of it (user's
+    report 2026-12-15: sixty names "not asked" read as sixty refusals; only the refusals are
+    named)."""
+    held = [(where, why) for where, why in blocked if ASKED_TO_WAIT in why or "resting" in why]
+    refused = sorted({where for where, why in blocked if (where, why) not in held})
+    checked = any(why == BOT_CHECKED for _, why in blocked)
+    notes: list[str] = []
+    if refused:
+        kind = "bot check" if checked else "too many requests"
+        notes.append(f"{BLOCKED_PREFIX} by {', '.join(refused)} ({kind})")
+    if held:
+        n = len({where for where, _ in held})
+        sites = f"{n} {'other ' if refused else ''}Workday site{'s' if n != 1 else ''}"
+        why = "because of it" if refused else f"({_unprefixed(held[0][1])})"
+        lead = "" if refused else f"{BLOCKED_PREFIX}: "
+        notes.append(f"{lead}{sites} not searched {why}")
+    return notes
+
+
+def _short(why: str, limit: int = 60) -> str:
+    """A reason cut to `limit` characters for a one-line report."""
+    return why if len(why) <= limit else why[: limit - 1].rstrip() + "…"
 
 
 def _shortlist(report: MatchReport, settings: Settings) -> list[JobPosting]:

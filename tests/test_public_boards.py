@@ -1063,9 +1063,11 @@ def test_source_problems_are_reported_in_plain_words() -> None:
     report = {r.name: r for r in _source_report([_Src(n) for n in names], {}, errors, {})}  # type: ignore[misc]
     assert report["reed"].status == "skipped" and site_unavailable(report["reed"].detail)
     company = report["company"].detail or ""
-    assert company.startswith("blocked by GSK:") and "1 other error(s)" in company
-    # a board on hold was never asked: it is not named as refusing (user's report 2026-12-03)
-    assert "not asked this time: Abbott (Workday's wd5" in company and "Abbott:" not in company
+    # only refusals are named; boards not asked because of them are counted (2026-12-15)
+    assert company == (
+        "blocked by GSK (too many requests); 1 other Workday site not searched because of it; "
+        "failed: Bayer (page not found (HTTP 404): the site may have moved its jobs)"
+    )
     assert "1 posting(s) not opened" in (report["linkedin_search"].detail or "")
 
 

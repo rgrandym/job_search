@@ -1252,8 +1252,64 @@ def test_listed_workday_postings_open_in_one_lane_and_report_a_browser_check() -
     ]
     assert list(_lanes(jobs)) == ["Workday"]
     detail = _partial_detail("company", {"company:GSK": BOT_CHECKED})
-    assert detail is not None and "browser check" in detail and "too many" not in detail
+    assert detail is not None and "bot check" in detail and "too many" not in detail
 
 
 def test_other_sites_are_paced_on_their_own() -> None:
     assert pace_key("boards-api.greenhouse.io") == "boards-api.greenhouse.io"
+
+
+def test_a_bot_check_names_the_employer_and_counts_the_workday_sites_not_asked() -> None:
+    """User's report 2026-12-15: sixty employers listed as "not asked" read as sixty refusals."""
+    from src.jobs.sources.companies import BOT_CHECKED
+    from src.services.search_service import _partial_detail
+
+    held = "blocked: Workday's careers sites asked us to slow down"
+    errors = {"company:Cytiva": BOT_CHECKED, "company:GSK": held, "company:Pfizer": held}
+    errors["company:Acme"] = "robots.txt disallows https://acme.example/jobs"
+    assert _partial_detail("company", errors) == (
+        "blocked by Cytiva (bot check); 2 other Workday sites not searched because of it; "
+        "failed: Acme (robots.txt disallows https://acme.example/jobs)"
+    )
+    resting = "blocked: Workday's careers sites are resting until 14:00 after it refused (x)"
+    assert _partial_detail("company", {"company:GSK": resting}) == (
+        "blocked: 1 Workday site not searched (Workday's careers sites are resting until 14:00 "
+        "after it refused (x))"
+    )
+
+
+def test_workday_requests_keep_their_own_slower_pace(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.jobs.sources.base as base
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(base.time, "sleep", sleeps.append)
+    http = HttpFetcher(settings.model_copy(update={"workday_delay_s": 3.0, "request_delay_s": 1.0}))
+    http.wait_turn("gsk.wd5.myworkdayjobs.com")
+    http.wait_turn("pfizer.wd1.myworkdayjobs.com")  # another employer: same, slower pace
+    http.wait_turn("boards-api.greenhouse.io")  # any other site: its own pace
+    http.wait_turn("boards-api.greenhouse.io")
+    assert len(sleeps) == 2
+    assert 2.5 < sleeps[0] <= 3.0 and 0.5 < sleeps[1] <= 1.0
+
+
+def test_robots_and_country_filters_survive_a_restart(settings: Settings) -> None:
+    """User's request 2026-12-15: a restarted server asked every Workday site for both again."""
+    from src.jobs.sources import kept
+
+    robots = "User-agent: *\nDisallow: /private\n"
+    http, seen = _http(settings, {"/robots.txt": robots})
+    assert http.allowed("https://gsk.wd5.myworkdayjobs.com/jobs")
+    assert not http.allowed("https://gsk.wd5.myworkdayjobs.com/private/x")
+    kept.put(settings, kept.FACETS, "api|united kingdom", {"Location_Country": ["gb"]}, 3600)
+    assert len(seen) == 1
+
+    with kept._lock:  # a restart: nothing in memory, only the file
+        kept._kept.clear()
+    later, seen_later = _http(settings, {})
+    assert not later.allowed("https://gsk.wd5.myworkdayjobs.com/private/x")
+    assert seen_later == []  # robots.txt not asked again
+    found = kept.get(settings, kept.FACETS, "api|united kingdom", 3600)
+    assert found == (True, {"Location_Country": ["gb"]})
+    assert kept.get(settings, kept.FACETS, "api|united kingdom", 0) == (False, None)  # too old

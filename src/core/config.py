@@ -139,6 +139,11 @@ class Settings(BaseSettings):
     # told to wait hours makes the app useless). What the app starts by itself leaves a site that
     # recently refused alone (`sources/rest.py`).
     keep_rests: bool = Field(False, description="Skip sites that recently refused us")
+    # One pace for all of Workday (its limit is shared by every employer's site): at one
+    # request a second its Cloudflare check stopped the search on 2026-12-09 and 2026-12-15.
+    workday_delay_s: float = Field(
+        3.0, ge=0, description="Seconds between requests to any Workday careers site"
+    )
     workday_retry_s: float = Field(
         60.0, ge=0, description="After Workday's last refusal, wait before its one second try"
     )
