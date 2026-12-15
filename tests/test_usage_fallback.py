@@ -539,3 +539,23 @@ def test_an_account_without_an_email_says_why_its_usage_is_not_read_live() -> No
     assert found.windows[0].used_percent == 40.0
     assert found.note.startswith(usage.NO_EMAIL_NOTE)
     assert "last reading" in found.note
+
+
+def test_a_calls_unified_windows_replace_an_old_share() -> None:
+    reset, week = time.time() + 3600, time.time() + 5 * 86400
+    usage.record_claude_limit(
+        {"rateLimitType": "five_hour", "status": "allowed", "utilization": 0.98, "resetsAt": reset}
+    )
+    usage.record_claude_limit(  # the CLI's current event: shares only inside unifiedWindows
+        {
+            "rateLimitType": "five_hour",
+            "status": "allowed",
+            "resetsAt": reset,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.17, "resetsAt": reset, "status": "allowed"},
+                "seven_day": {"utilization": 0.01, "resetsAt": week, "status": "allowed"},
+            },
+        }
+    )
+    found = {w.name: (w.used_percent, w.resets_at) for w in usage.claude_windows().windows}
+    assert found == {"5h": (17.0, reset), "7d": (1.0, week)}

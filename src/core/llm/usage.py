@@ -216,6 +216,21 @@ def record_claude_limit(info: dict[str, Any], account: str = DEFAULT_ACCOUNT) ->
         win["overage"] = bool(info.get("isUsingOverage"))
         win["observedAt"] = time.time()
         mine[str(kind)] = win
+        # The CLI now states every window's share here, far from a limit too; without this a
+        # share read near a limit stood until the reset while its reading time moved on.
+        unified = info.get("unifiedWindows")
+        for name, raw in unified.items() if isinstance(unified, dict) else ():
+            if name not in _CLAUDE_NAMES or not isinstance(raw, dict):
+                continue
+            if not isinstance(raw.get("utilization"), (int, float)):
+                continue
+            one = dict(mine.get(name) or {})
+            one.update(utilization=float(raw["utilization"]), observedAt=win["observedAt"])
+            if raw.get("resetsAt"):
+                one["resetsAt"] = raw["resetsAt"]
+            if raw.get("status"):
+                one["status"] = raw["status"]
+            mine[name] = one
         mine["observed_at"] = win["observedAt"]
         _write("usage_claude.json", _claude)
 
